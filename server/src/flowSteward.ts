@@ -181,6 +181,48 @@ export function saveGraphRevision(input: {
   return { graph: stored, revision };
 }
 
+/**
+ * Record code-owned builtin flow boundaries without writing a mutable graph
+ * mirror. A deploy is a first-class ledger author at runtime.
+ */
+export function registerBuiltinFlowRevisions(input: {
+  templates?: readonly Graph[];
+  at?: number;
+} = {}): FlowRevision[] {
+  const templates = input.templates ?? TEMPLATES;
+  const authoredBy: FlowRevisionAuthor = { kind: "deploy" };
+  const registered: FlowRevision[] = [];
+  for (const template of templates) {
+    if (!template.builtin) continue;
+    const graph = structuredClone(template);
+    const digest = graphSha256(graph);
+    const previous = listFlowRevisions(graph.id, 1)[0];
+    if (previous?.graphSha256 === digest) continue;
+    const createdAt = Math.max(input.at ?? Date.now(), (previous?.createdAt ?? -1) + 1);
+    const revision: FlowRevision = {
+      revisionId: `flowrev_${sha256(canonicalJson({
+        graphId: graph.id,
+        digest,
+        authoredBy,
+        createdAt,
+        nonce: randomUUID(),
+      }))}`,
+      graphId: graph.id,
+      scope: graphScope(graph),
+      ...(graph.projectId ? { projectId: graph.projectId } : {}),
+      authoredBy,
+      reason: "builtin updated in release",
+      patchSummary: diffSummary(previous?.graph, graph),
+      graphSha256: digest,
+      graph,
+      createdAt,
+    };
+    appendFlowRevision(revision);
+    registered.push(revision);
+  }
+  return registered;
+}
+
 function relevantRuns(graphId: string, projectKey?: string): RunRecord[] {
   const normalized = projectKey ? projectKeyFor(projectKey) : undefined;
   return listRuns().filter((run) => run.graphId === graphId

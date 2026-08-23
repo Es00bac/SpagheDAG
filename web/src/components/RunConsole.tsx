@@ -1,15 +1,21 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BrandGlyph } from "./BrandGlyph";
+import { FollowUpMessage } from "./FollowUpMessage";
 import ReactMarkdown from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
 import * as api from "../api";
 import {
+  continuationOptionLabel,
   deriveRunView,
+  filterTimelineByVerbosity,
+  loadVerbosityPreference,
   operatorDecisionsFor,
+  preferredContinuationNode,
   pretty,
   recordOf,
   runtimeNodeLabel,
+  saveVerbosityPreference,
   shouldStickToBottom,
   taskOutcomeBadge,
   timelineWindow,
@@ -19,6 +25,7 @@ import {
   type ApprovalView,
   type TaskDisplayStatus,
   type TimelineItem,
+  type VerbosityLevel,
 } from "../runView";
 import {
   mergeTaskEventEnvelopeLedger,
@@ -47,8 +54,11 @@ import {
   parsePromptEnqueueResult,
   parseTaskTurnControlEvent,
   parseTaskTurnSteerResult,
+  queuePromptIndex,
   steerComposerBlockReason,
   steerPromptIssue,
+  steerToggleOffered,
+  steerUnavailableHint,
   taskControlRunning,
 } from "../taskControl";
 import {
@@ -156,7 +166,7 @@ import { ForkDialog } from "./ForkDialog";
 import { GoalPanel, type GoalUpdateInput } from "./GoalPanel";
 import { WorkflowBrief } from "./WorkflowBrief";
 import { McpSelectionControl, McpSessionConfigurationCard, McpWorkbench } from "./McpWorkbench";
-import { ComposerDeliveryToggle, ComposerModeTray, ComposerStatusChips, PermissionChip } from "./ComposerChrome";
+import { ComposerDeliveryToggle, ComposerModeTray, ComposerStatusChips, EvidenceDisclosure, PermissionChip } from "./ComposerChrome";
 import {
   PluginSelectionControl,
   PluginSessionConfigurationCard,
@@ -373,12 +383,14 @@ function Timeline({
   activeNodeId,
   approvals,
   resolvedReferences,
+  queuePrompts,
 }: {
   items: TimelineItem[];
   graph: Graph;
   activeNodeId?: string;
   approvals: ApprovalView[];
   resolvedReferences: ResolvedTaskReference[];
+  queuePrompts?: Map<string, string>;
 }) {
   const labels = new Map(graph.nodes.map((node) => [node.id, node.label]));
   const approvalIds = new Set(approvals.map((approval) => approval.requestId));
@@ -473,6 +485,16 @@ function Timeline({
         if (item.kind === "agent-profile-lifecycle") {
           return <AgentProfileLifecycleCard key={item.id} event={item.event} nodeLabel={label} />;
         }
+        if (item.kind === "follow-up") {
+          return (
+            <FollowUpMessage
+              key={item.id}
+              item={item}
+              prompt={item.queueItemId ? queuePrompts?.get(item.queueItemId) : undefined}
+              nodeLabel={itemNodeId ? (labels.get(itemNodeId) ?? runtimeNodeLabel(itemNodeId)) : undefined}
+            />
+          );
+        }
         return (
           <div className={`timeline-notice notice-${item.tone}${item.accent ? ` notice-${item.accent}` : ""}`} key={item.id}>
             <span>{item.tone === "warning" ? "!" : item.tone === "error" ? "×" : item.tone === "success" ? "✓" : "i"}</span>
@@ -494,6 +516,11 @@ export function RunConsole({ active = true, graph, graphs = [], autoRun, onBack,
   const [recordUsage, setRecordUsage] = useState<Usage>({ inputTokens: 0, outputTokens: 0 });
   const [taskLoadError, setTaskLoadError] = useState<{ id: string; message: string }>();
   const [visibleTimelineCount, setVisibleTimelineCount] = useState(TIMELINE_WINDOW_SIZE);
+  const [verbosity, setVerbosity] = useState<VerbosityLevel>(() => loadVerbosityPreference(window.localStorage));
+  const selectVerbosity = useCallback((level: VerbosityLevel) => {
+    setVerbosity(level);
+    saveVerbosityPreference(window.localStorage, level);
+  }, []);
   const [taskPrompt, setTaskPrompt] = useState("");
   const [taskAutomation, setTaskAutomation] = useState<AutomationTaskProvenance>();
   const [draft, setDraft] = useState(autoRun?.prompt ?? "");
@@ -649,10 +676,15 @@ export function RunConsole({ active = true, graph, graphs = [], autoRun, onBack,
     () => deriveRunView(activeGraph, events, recordStatus, recordFinal),
     [activeGraph, events, recordFinal, recordStatus],
   );
-  const windowedTimeline = useMemo(
-    () => timelineWindow(view.timeline, visibleTimelineCount),
-    [visibleTimelineCount, view.timeline],
+  const filteredTimeline = useMemo(
+    () => filterTimelineByVerbosity(view.timeline, verbosity),
+    [view.timeline, verbosity],
   );
+  const windowedTimeline = useMemo(
+    () => timelineWindow(filteredTimeline, visibleTimelineCount),
+    [filteredTimeline, visibleTimelineCount],
+  );
+  const queuePrompts = useMemo(() => queuePromptIndex(taskControl), [taskControl]);
   const operatorDecisions = useMemo(
     () => (recordOutcome === "needs_operator" ? operatorDecisionsFor(events) : []),
     [events, recordOutcome],
@@ -683,7 +715,7 @@ export function RunConsole({ active = true, graph, graphs = [], autoRun, onBack,
     el.scrollTo({ top: el.scrollHeight, behavior });
   }, []);
   useEffect(() => {
-    const length = view.timeline.length;
+    const length = filteredTimeline.length;
     const previousLength = timelineLengthRef.current;
     timelineLengthRef.current = length;
     if (length > previousLength && !stuckToBottom) {
@@ -693,7 +725,7 @@ export function RunConsole({ active = true, graph, graphs = [], autoRun, onBack,
     const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
     const frame = requestAnimationFrame(() => scrollTailIntoView(reduced ? "instant" : "smooth"));
     return () => cancelAnimationFrame(frame);
-  }, [scrollTailIntoView, stuckToBottom, view.finalOutput, view.timeline]);
+  }, [filteredTimeline, scrollTailIntoView, stuckToBottom, view.finalOutput]);
   const jumpToLatest = useCallback(() => {
     const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
     setStuckToBottom(true);
@@ -2569,7 +2601,12 @@ export function RunConsole({ active = true, graph, graphs = [], autoRun, onBack,
       pluginSelection,
       delivery,
     };
-    const nodeId = continuationNode || taskControl.activeTurn?.nodeId || sessionNodes.at(-1);
+    // Client-side executor preference: an explicit operator selection wins,
+    // then the active turn's node, then the newest execute-stage (write-
+    // capable) session, then the newest session — never a read-only judge
+    // lane by accident.
+    const nodeId = continuationNode
+      || preferredContinuationNode(sessionNodes, taskControl.activeTurn?.nodeId);
     if (!nodeId) {
       setMessage("No exact resumable model node is available for this queued prompt.");
       return;
@@ -2882,6 +2919,24 @@ export function RunConsole({ active = true, graph, graphs = [], autoRun, onBack,
     }
   }, [refreshTaskControl, runId, surfaceCommandError, taskControl]);
 
+  // Esc interrupts the active turn — the harness-parity escape hatch — but
+  // only when no menu, modal, editor, or search field is open; the dedicated
+  // Escape handlers (task menu, rename editor, task search) keep precedence.
+  const activeTurnId = taskControl?.activeTurn?.turnId;
+  useEffect(() => {
+    if (!activeTurnId) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
+      if (taskMenuOpen || renamingTask || forkOpen || projectFormOpen || setupOpen) return;
+      event.preventDefault();
+      void interruptTurn(activeTurnId);
+    };
+    window.addEventListener("keydown", onEscape);
+    return () => window.removeEventListener("keydown", onEscape);
+  }, [activeTurnId, forkOpen, interruptTurn, projectFormOpen, renamingTask, setupOpen, taskMenuOpen]);
+
   const stopHookBlockedTask = useCallback(async () => {
     const block = taskControl?.hookBlock;
     const activeTurn = taskControl?.activeTurn;
@@ -2983,8 +3038,8 @@ export function RunConsole({ active = true, graph, graphs = [], autoRun, onBack,
 
   useEffect(() => {
     if (continuationNode && queueNodeIds.includes(continuationNode)) return;
-    setContinuationNode(taskControl?.activeTurn?.nodeId ?? queueNodeIds.at(-1) ?? "");
-  }, [continuationNode, queueNodeIds, taskControl?.activeTurn?.nodeId]);
+    setContinuationNode(preferredContinuationNode(sessionNodes, taskControl?.activeTurn?.nodeId) ?? "");
+  }, [continuationNode, queueNodeIds, sessionNodes, taskControl?.activeTurn?.nodeId]);
 
   const status: TaskDisplayStatus = taskControl?.activeTurn
     ? taskControl.activeTurn.status === "waiting_approval"
@@ -3066,7 +3121,8 @@ export function RunConsole({ active = true, graph, graphs = [], autoRun, onBack,
   const composerMcpEmpty = mcpSelection.mode === "none"
     || (mcpSelection.mode === "explicit" && (mcpSelection.serverIds?.length ?? 0) === 0)
     || (mcpSelection.mode === "enabled" && (mcpCatalog?.entries.filter((entry) => entry.enabled).length ?? 0) === 0);
-  const queueNodeId = continuationNode || taskControl?.activeTurn?.nodeId || queueNodeIds.at(-1);
+  const queueNodeId = continuationNode
+    || preferredContinuationNode(sessionNodes, taskControl?.activeTurn?.nodeId);
   const continuationAdmitsNow = Boolean(
     runId
     && taskControl
@@ -3084,6 +3140,16 @@ export function RunConsole({ active = true, graph, graphs = [], autoRun, onBack,
     ? taskControl?.steerTargets.find((target) => target.turnId === delivery.turnId && target.nodeId === delivery.nodeId)
     : undefined;
   const exactSteerTargetReady = selectedSteerTarget?.mode === "immediate" && selectedSteerTarget.availability === "ready";
+  const steerQuietHint = taskControl ? steerUnavailableHint(taskControl.steerTargets) : undefined;
+  // A steer draft whose live target ended (or never supported steering) must
+  // fall back to queue delivery instead of wedging the composer.
+  useEffect(() => {
+    if (delivery.mode !== "steer") return;
+    if (!taskControl || !taskControl.steerTargets.some((target) =>
+      target.mode === "immediate" && target.turnId === delivery.turnId && target.nodeId === delivery.nodeId)) {
+      setDelivery({ mode: "queue" });
+    }
+  }, [delivery, taskControl]);
   const steerTextProblem = delivery.mode === "steer" ? steerPromptIssue(draft) : undefined;
   const composerBusy = taskControlBusy === "task.start"
     || taskControlBusy === "prompt.enqueue"
@@ -3807,6 +3873,25 @@ export function RunConsole({ active = true, graph, graphs = [], autoRun, onBack,
 
         <div className="task-body">
           <div className="conversation-column">
+            <div className="transcript-toolbar" aria-label="Transcript controls">
+              <span className="transcript-toolbar-label">Transcript</span>
+              <div className="transcript-verbosity" role="group" aria-label="Transcript verbosity">
+                {([
+                  ["narrate", "Narrate", "Milestones, stage and role changes, outcomes, approvals, and operator decisions only"],
+                  ["work", "Work", "Narrate plus tool cards and text — the working transcript"],
+                  ["debug", "Debug", "Everything the host recorded, including reasoning and routing internals"],
+                ] as Array<[VerbosityLevel, string, string]>).map(([level, label, title]) => (
+                  <button
+                    key={level}
+                    type="button"
+                    aria-pressed={verbosity === level}
+                    className={verbosity === level ? "active" : ""}
+                    title={title}
+                    onClick={() => selectVerbosity(level)}
+                  >{label}</button>
+                ))}
+              </div>
+            </div>
             {!stuckToBottom && <JumpToLatestPill unseenCount={unseenCards} onJump={jumpToLatest} />}
             <div
               className="conversation-scroll"
@@ -3865,6 +3950,7 @@ export function RunConsole({ active = true, graph, graphs = [], autoRun, onBack,
                 activeNodeId={view.activeNode?.id}
                 approvals={view.approvals}
                 resolvedReferences={resolvedReferences}
+                queuePrompts={queuePrompts}
               />
               {view.finalOutput && !hasFinalDuplicate && (
                 <article className="assistant-message final-message">
@@ -3914,12 +4000,15 @@ export function RunConsole({ active = true, graph, graphs = [], autoRun, onBack,
                   stopLocked={taskSessionCommandLocks.some((lock) => lock.intentType === "task.stop")}
                 />
               )}
-              {runId && taskControl && taskControl.steerTargets.length > 0 && (
+              {runId && taskControl && steerToggleOffered(taskControl.steerTargets) && (
                 <ComposerDeliveryToggle
                   mode={delivery.mode}
-                  onChange={(mode: "queue" | "steer") => setDelivery(mode === "steer"
-                    ? { mode: "steer", turnId: taskControl.steerTargets[0]!.turnId, nodeId: taskControl.steerTargets[0]!.nodeId }
-                    : { mode: "queue" })}
+                  onChange={(mode: "queue" | "steer") => {
+                    const target = mode === "steer"
+                      ? taskControl.steerTargets.find((candidate) => candidate.mode === "immediate")
+                      : undefined;
+                    setDelivery(target ? { mode: "steer", turnId: target.turnId, nodeId: target.nodeId } : { mode: "queue" });
+                  }}
                   disabled={Boolean(draftLock) || Boolean(composerBusy)}
                 />
               )}
@@ -4049,7 +4138,11 @@ export function RunConsole({ active = true, graph, graphs = [], autoRun, onBack,
                         aria-label="Queue target model node"
                       >
                         {queueNodeIds.length === 0 && <option value="">No resumable node</option>}
-                        {queueNodeIds.map((nodeId) => <option key={nodeId} value={nodeId}>{labels.get(nodeId) ?? runtimeNodeLabel(nodeId)}</option>)}
+                        {queueNodeIds.map((nodeId) => (
+                          <option key={nodeId} value={nodeId} title={nodeId}>
+                            {continuationOptionLabel(nodeId, labels.get(nodeId))}
+                          </option>
+                        ))}
                       </select>
                     ) : null}
                     {!runId && selectedProject && (
@@ -4067,7 +4160,7 @@ export function RunConsole({ active = true, graph, graphs = [], autoRun, onBack,
                       <span className="composer-context">
                         {delivery.mode === "steer"
                           ? exactSteerTargetReady ? "Steer current · exact live target" : "Steer target unavailable · nothing queues"
-                          : continuationAdmitsNow ? "Send follow-up · admits now" : "Queue next · immutable FIFO"}
+                          : `${continuationAdmitsNow ? "Send follow-up · admits now" : "Queue next · immutable FIFO"}${steerQuietHint ? ` · ${steerQuietHint}` : ""}`}
                       </span>
                     )}
                   </>
@@ -4258,10 +4351,17 @@ export function RunConsole({ active = true, graph, graphs = [], autoRun, onBack,
                   {view.sessions.map((session) => (
                     <div className="session-row" key={`${session.nodeId}:${session.sessionId}`}>
                       <span className={`provider-mark provider-${session.backend}`}>{session.backend.charAt(0).toUpperCase()}</span>
-                      <div><strong>{labels.get(session.nodeId) ?? session.nodeId}</strong><code title={session.sessionId}>{session.sessionId.slice(0, 12)}</code></div>
-                      <span>{session.resumed ? "resumed" : `ACP ${session.protocolVersion}`}</span>
+                      <div><strong>{labels.get(session.nodeId) ?? runtimeNodeLabel(session.nodeId)}</strong><span>{session.resumed ? "resumed session" : `new session · ACP ${session.protocolVersion}`}</span></div>
                     </div>
                   ))}
+                  <EvidenceDisclosure label="Session evidence">
+                    {view.sessions.map((session) => (
+                      <div className="mcp-evidence-row" key={`${session.nodeId}:${session.sessionId}`}>
+                        <span>{labels.get(session.nodeId) ?? runtimeNodeLabel(session.nodeId)} · {session.backend}</span>
+                        <code title={session.sessionId}>{session.sessionId}</code>
+                      </div>
+                    ))}
+                  </EvidenceDisclosure>
                 </section>
               )}
             </div>

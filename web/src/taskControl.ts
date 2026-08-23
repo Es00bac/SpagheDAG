@@ -452,6 +452,35 @@ export function queueAdmissionLabel(control: TaskControlView): string {
   return "Admissions blocked";
 }
 
+/**
+ * Frozen prompt text per queue item, from durable queue evidence. The
+ * transcript uses this to render a queued follow-up as the operator's own
+ * message before dispatch rewrites it.
+ */
+export function queuePromptIndex(control: TaskControlView | undefined): Map<string, string> {
+  const index = new Map<string, string>();
+  for (const item of control?.queue.items ?? []) {
+    if (typeof item.prompt === "string" && item.prompt.trim()) index.set(item.queueItemId, item.prompt);
+  }
+  return index;
+}
+
+/**
+ * Steer is offered only when a live target actually supports immediate
+ * steering. A steerTargets list full of "unsupported" entries must render a
+ * queue-only composer with a quiet hint — never a Steer toggle that wedges
+ * the draft with "Steer target unavailable · nothing queues".
+ */
+export function steerToggleOffered(steerTargets: TaskTurnSteerTarget[]): boolean {
+  return steerTargets.some((target) => target.mode === "immediate");
+}
+
+export function steerUnavailableHint(steerTargets: TaskTurnSteerTarget[]): string | undefined {
+  return steerTargets.length > 0 && !steerToggleOffered(steerTargets)
+    ? "same-turn steer unavailable"
+    : undefined;
+}
+
 export function taskControlRunning(control: TaskControlView | undefined): boolean {
   return Boolean(control?.activeTurn);
 }

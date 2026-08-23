@@ -129,7 +129,7 @@ function buildTemplates(): Graph[] {
         "Examine nested review",
         "Route review escape",
         "Route delivery or execute",
-        "Commit next queue version",
+        "Commit next queue version (drain + grow)",
         "Reflect",
       ],
       stageNodeIds: [
@@ -141,7 +141,7 @@ function buildTemplates(): Graph[] {
         ["review-state", "review-fit", "review-examiner", "review-route"],
         ["accept-review", "repeat-review", "unresolved-review"],
         ["decisions-route", "objective-route", "completion-route", "exec-loop", "exec-work", "exec-verify-fit", "exec-judge", "exec-verdict-route", "exec-completion-route", "exec-retry", "exec-delivered"],
-        ["remove-work", "advance-work", "needs-operator"],
+        ["remove-work", "grow-work", "advance-work", "needs-operator"],
         ["reflect", "completed", "attention", "guarded"],
       ],
     },
@@ -296,6 +296,14 @@ function buildTemplates(): Graph[] {
 
       scopedNode("work-loop", "remove-work", "list-update", "Remove the completed work item", 390, 1280, {
         listUpdate: { itemType: "text", operation: "remove-first", match: "deep-equal" },
+      }),
+      // The queue populates while it drains: one committed version per
+      // iteration removes the finished item and appends whatever the accepted
+      // synthesis decomposed the work into. Growth is bounded by the envelope
+      // (at most 16 items per synthesis) and by this loop's existing iteration
+      // and elapsed guards — nothing here relaxes them.
+      scopedNode("work-loop", "grow-work", "list-update", "Append decomposed work items", 690, 1280, {
+        listUpdate: { itemType: "text", operation: "append-all", match: "deep-equal" },
       }),
       scopedNode("work-loop", "advance-work", "loop-next", "Next · commit queue and continue", 1040, 1280),
       scopedNode("work-loop", "needs-operator", "loop-break", "Break · operator decision required", 1370, 1280),
@@ -460,7 +468,9 @@ function buildTemplates(): Graph[] {
       dataEdge("review-examiner", "assessment", "unresolved-review", "assessment", "assessment"),
       dataEdge("work-state", "current", "remove-work", "list", { kind: "list", item: "text" }),
       dataEdge("current-work", "item", "remove-work", "item", "text"),
-      dataEdge("remove-work", "list", "work-state", "next", { kind: "list", item: "text" }),
+      dataEdge("remove-work", "list", "grow-work", "list", { kind: "list", item: "text" }),
+      dataEdge("synthesis", "workItems", "grow-work", "item", { kind: "list", item: "text" }),
+      dataEdge("grow-work", "list", "work-state", "next", { kind: "list", item: "text" }),
 
       dataEdge("synthesis", "assessment", "decisions-route", "assessment", "assessment"),
       dataEdge("synthesis", "assessment", "objective-route", "assessment", "assessment"),

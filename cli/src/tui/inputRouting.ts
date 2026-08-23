@@ -33,3 +33,38 @@ export function routeTuiCtrlC(
   if (context.composerOpen) return { action: 'preserve-composer' };
   return routeTaskCtrlC(context.running, context.taskId, now, lastInterruptAt);
 }
+
+export interface ApprovalQuickSelectRequest {
+  requestId: string;
+  options: ReadonlyArray<{ optionId: string; name: string }>;
+}
+
+export type ApprovalQuickSelectDecision =
+  | { action: 'resolve'; requestId: string; optionId: string; optionName: string }
+  | { action: 'unavailable'; optionCount: number }
+  | { action: 'ignore' };
+
+/**
+ * Numbered approval quick-select. A bare digit 1..9 with an empty composer
+ * resolves the OLDEST pending request (FIFO, matching the visible legend);
+ * anything else leaves the key alone so prompts can still start with digits
+ * whenever no approval is pending or the composer already holds text.
+ * `/approve <request-id> <option-id>` remains the scriptable path and the only
+ * way to reach a non-oldest request or options beyond 9.
+ */
+export function routeApprovalQuickSelect(
+  ch: string,
+  approvals: ReadonlyArray<ApprovalQuickSelectRequest>,
+  composerEmpty: boolean,
+): ApprovalQuickSelectDecision {
+  if (!composerEmpty || approvals.length === 0 || !/^[1-9]$/.test(ch)) return { action: 'ignore' };
+  const oldest = approvals[0]!;
+  const option = oldest.options[Number(ch) - 1];
+  if (!option) return { action: 'unavailable', optionCount: oldest.options.length };
+  return {
+    action: 'resolve',
+    requestId: oldest.requestId,
+    optionId: option.optionId,
+    optionName: option.name,
+  };
+}

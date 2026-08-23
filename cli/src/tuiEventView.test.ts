@@ -191,6 +191,59 @@ test('queue and exact-turn control events use distinct lifecycle colors and iden
   assert.match(terminal.lines[0]!.text, /turn turn-two succeeded · queue queue-one.*recovery none/);
 });
 
+test('blocked queue-state renders prominently with the reason inline', () => {
+  const blocked = presentTaskEvent(envelope<WsEvent>(3, 'queue-state', {
+    type: 'queue-state', mode: 'running', admission: 'blocked',
+    reason: 'waiting for operator decision', commandId: 'command-block', ts: 2,
+  }));
+  assert.equal(blocked.lines[0]!.color, TUI_STAGE_COLORS.error);
+  assert.equal(blocked.lines[0]!.bold, true);
+  assert.match(
+    blocked.lines[0]!.text,
+    /queue BLOCKED · waiting for operator decision · mode running · command command-block/,
+  );
+
+  // A blocked state without a reason still says so, never success-green.
+  const silent = presentTaskEvent(envelope<WsEvent>(4, 'queue-state', {
+    type: 'queue-state', mode: 'running', admission: 'blocked', commandId: 'command-block', ts: 3,
+  }));
+  assert.equal(silent.lines[0]!.color, TUI_STAGE_COLORS.error);
+  assert.match(silent.lines[0]!.text, /queue BLOCKED · admission blocked/);
+
+  // Eligible admission keeps the success-green running rendering.
+  const eligible = presentTaskEvent(envelope<WsEvent>(5, 'queue-state', {
+    type: 'queue-state', mode: 'running', admission: 'eligible', commandId: 'command-run', ts: 4,
+  }));
+  assert.equal(eligible.lines[0]!.color, TUI_STAGE_COLORS.output);
+  assert.match(eligible.lines[0]!.text, /queue running · admission eligible · command command-run/);
+});
+
+test('approval request renders numbered quick-select options with the explicit command fallback', () => {
+  const request = presentTaskEvent(envelope<WsEvent>(7, 'approval-request', {
+    type: 'approval-request',
+    nodeId: 'exec-work',
+    sessionId: 's',
+    requestId: 'permission-9',
+    toolCall: { title: 'Edit file' },
+    options: [
+      { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+    ],
+  }));
+  assert.match(request.lines[1]!.text, /1\) allow-once\s+Allow once \(allow_once\)/);
+  assert.match(request.lines[2]!.text, /2\) reject-once\s+Reject \(reject_once\)/);
+  assert.match(request.lines[3]!.text, /press 1-2 with an empty composer/);
+  assert.match(request.lines[3]!.text, /\/approve permission-9 <option-id>/);
+  assert.match(request.lines[3]!.text, /\/reject permission-9/);
+
+  // Without advertised options the hint stays the explicit command only.
+  const bare = presentTaskEvent(envelope<WsEvent>(8, 'approval-request', {
+    type: 'approval-request', nodeId: 'agent', sessionId: 's',
+    requestId: 'permission-0', toolCall: { title: 'Run' }, options: [],
+  }));
+  assert.match(bare.lines[1]!.text, /^    \/approve permission-0 <option-id>  or  \/reject permission-0$/);
+});
+
 test('hook lifecycle evidence uses the hook palette, contains hostile text, and flags task-stop-only blocks', () => {
   const decision = presentTaskEvent(envelope<WsEvent>(7, 'hook-decision', {
     type: 'hook-decision',

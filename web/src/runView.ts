@@ -122,10 +122,25 @@ export type TimelineItem =
     }
   | {
       id: string;
+      kind: "follow-up";
+      nodeId?: string;
+      queueItemId?: string;
+      ordinal?: number;
+      state: "queued" | "admitted" | "dispatched" | "cancelled";
+      /** The operator's own text; filled at dispatch (or by the renderer from queue evidence). */
+      text?: string;
+      /** Host-constructed preamble (goal binding, replay context) admitted with the turn. */
+      hostContext?: string;
+      turnId?: string;
+    }
+  | {
+      id: string;
       kind: "notice";
       nodeId?: string;
       tone: "info" | "warning" | "error" | "success";
       accent?: "queue" | "turn" | "interrupt" | "steer" | "goal" | "fork" | "context" | "loop" | "assessment" | "data" | "hook";
+      /** Minimum verbosity at which this notice renders; defaults derive from tone/accent. */
+      verbosity?: VerbosityLevel;
       title: string;
       detail?: string;
     };
@@ -163,6 +178,149 @@ export function evidenceAge(lastSeenAt: number | undefined, now = Date.now()): E
 export const TIMELINE_WINDOW_SIZE = 200;
 export const TIMELINE_WINDOW_STEP = 200;
 export const STICK_TO_BOTTOM_THRESHOLD_PX = 40;
+
+/**
+ * Transcript verbosity levels (W5.6/W7 observability minimums):
+ * narrate = milestones, stage/role changes, outcomes, approvals, operator
+ * decisions; work = default, adds tool cards and text; debug = everything
+ * (the previous single-level behavior).
+ */
+export type VerbosityLevel = "narrate" | "work" | "debug";
+
+export const VERBOSITY_STORAGE_KEY = "spaghedag.transcript.verbosity";
+const VERBOSITY_RANK: Record<VerbosityLevel, number> = { narrate: 0, work: 1, debug: 2 };
+const NARRATE_ACCENTS = new Set(["turn", "queue", "goal", "fork", "interrupt", "steer", "assessment"]);
+const DEBUG_ACCENTS = new Set(["data", "loop", "context", "hook"]);
+
+export function timelineItemVerbosity(item: TimelineItem): VerbosityLevel {
+  switch (item.kind) {
+    case "stage":
+    case "message":
+    case "follow-up":
+      return "narrate";
+    case "reasoning":
+      return "debug";
+    case "notice":
+      if (item.verbosity) return item.verbosity;
+      if (item.tone === "error" || item.tone === "warning") return "narrate";
+      if (item.accent && NARRATE_ACCENTS.has(item.accent)) return "narrate";
+      if (item.accent && DEBUG_ACCENTS.has(item.accent)) return "debug";
+      return "work";
+    default:
+      return "work";
+  }
+}
+
+export function filterTimelineByVerbosity(items: TimelineItem[], level: VerbosityLevel): TimelineItem[] {
+  const rank = VERBOSITY_RANK[level];
+  return items.filter((item) => VERBOSITY_RANK[timelineItemVerbosity(item)] <= rank);
+}
+
+export function parseVerbosityLevel(value: string | null | undefined): VerbosityLevel | undefined {
+  return value === "narrate" || value === "work" || value === "debug" ? value : undefined;
+}
+
+/** Loads the operator's persisted verbosity preference; Work when unset or invalid. */
+export function loadVerbosityPreference(storage: { getItem(key: string): string | null }): VerbosityLevel {
+  try {
+    return parseVerbosityLevel(storage.getItem(VERBOSITY_STORAGE_KEY)) ?? "work";
+  } catch {
+    return "work";
+  }
+}
+
+export function saveVerbosityPreference(storage: { setItem(key: string, value: string): unknown }, level: VerbosityLevel): void {
+  try {
+    storage.setItem(VERBOSITY_STORAGE_KEY, level);
+  } catch {
+    // Preference persistence is best-effort; the in-memory level still applies.
+  }
+}
+
+/**
+ * Operator follow-ups are dispatched with a host-constructed preamble (goal
+ * binding, context replay) before the marker. Split the rewritten prompt so
+ * the transcript can render the operator's own words as the message and the
+ * host preamble one disclosure down.
+ */
+const OPERATOR_PROMPT_MARKER = "[Current operator prompt]";
+
+export function splitHostBoundPrompt(prompt: string): { operatorText: string; hostContext?: string } {
+  const markerIndex = prompt.indexOf(OPERATOR_PROMPT_MARKER);
+  if (markerIndex === -1) return { operatorText: prompt };
+  const hostContext = prompt.slice(0, markerIndex).trim();
+  return {
+    operatorText: prompt.slice(markerIndex + OPERATOR_PROMPT_MARKER.length).replace(/^\s+/, ""),
+    ...(hostContext ? { hostContext } : {}),
+  };
+}
+
+/**
+ * A blocked queue is the opposite of "admissions resumed": the card is keyed
+ * on `admission` (not `mode`) so a blocked queue can never render under a
+ * resumed title. Mirrors the composer's amber chip truth.
+ */
+export function queueStateNotice(event: Extract<WsEvent, { type: "queue-state" }>): {
+  tone: "info" | "warning" | "error" | "success";
+  title: string;
+  detail?: string;
+} {
+  if (event.admission === "blocked") {
+    return {
+      tone: "error",
+      title: "Queue admissions blocked",
+      detail: event.reason
+        ? `${event.reason.replace(/_/g, " ")} — new follow-ups wait until the block clears`
+        : "New follow-ups wait until the block clears",
+    };
+  }
+  if (event.admission === "paused") {
+    return {
+      tone: "warning",
+      title: "Queue admissions paused",
+      detail: event.reason?.replace(/_/g, " "),
+    };
+  }
+  return {
+    tone: "success",
+    title: "Queue admissions resumed",
+    detail: event.reason?.replace(/_/g, " "),
+  };
+}
+
+/** Execute-stage lane naming shared by the client-side continuation default. */
+export function isExecuteStageNodeId(nodeId: string): boolean {
+  const lowered = nodeId.toLowerCase();
+  return lowered.includes("execute") || lowered.includes("exec-work") || lowered.includes("exec_work");
+}
+
+/**
+ * Client-side reply-target default: the active turn's node when one exists,
+ * then the newest execute-stage (write-capable) session, then the newest
+ * session. An explicit operator selection always wins over this default.
+ */
+export function preferredContinuationNode(nodeIds: string[], activeNodeId?: string): string | undefined {
+  if (activeNodeId) return activeNodeId;
+  for (let index = nodeIds.length - 1; index >= 0; index -= 1) {
+    if (isExecuteStageNodeId(nodeIds[index]!)) return nodeIds[index];
+  }
+  return nodeIds.at(-1);
+}
+
+/** Human-readable option label for the queue-target node select. */
+export function continuationOptionLabel(nodeId: string, graphLabel?: string): string {
+  const label = graphLabel?.trim();
+  if (label) return label;
+  const last = nodeId.includes("/") ? (nodeId.split("/").at(-1) ?? nodeId) : nodeId;
+  if (!last.match(/^[a-z]+-\d+(?:-\d+)?$/i)) {
+    return last
+      .split(/[-_/]+/)
+      .filter(Boolean)
+      .join(" ")
+      .replace(/^./, (letter) => letter.toUpperCase());
+  }
+  return runtimeNodeLabel(nodeId);
+}
 
 /**
  * Stickiness test for the transcript scroller: the user counts as stuck to
@@ -353,6 +511,7 @@ export function deriveRunView(
   const approvals = new Map<string, ApprovalView>();
   const sessions = new Map<string, SessionView>();
   const tools = new Map<string, Extract<TimelineItem, { kind: "tool" }>>();
+  const followUps = new Map<string, Extract<TimelineItem, { kind: "follow-up" }>>();
   const terminalOutputs = new Map<string, Extract<WsEvent, { type: "terminal-output" }>>();
   const plans = new Map<string, Extract<TimelineItem, { kind: "plan" }>>();
   const turnNodes = new Map<string, string>();
@@ -436,14 +595,46 @@ export function deriveRunView(
         breakStreamingGroups();
         nodeFor(event.nodeId).status = "running";
         if (event.continued) {
-          timeline.push({
-            id,
-            kind: "notice",
-            nodeId: event.nodeId,
-            tone: "info",
-            title: "Follow-up turn",
-            detail: event.prompt,
-          });
+          const { operatorText, hostContext } = splitHostBoundPrompt(event.prompt);
+          // Prefer the admitted follow-up for this node; fall back to the
+          // newest admitted item when continuation targeting re-seated the
+          // dispatch onto a different write-capable node.
+          const admitted = [...followUps.values()].reverse()
+            .find((item) => item.nodeId === event.nodeId && item.state === "admitted")
+            ?? [...followUps.values()].reverse()
+              .find((item) => item.state === "admitted");
+          if (admitted) {
+            admitted.state = "dispatched";
+            admitted.nodeId = event.nodeId;
+            admitted.text = operatorText;
+            if (hostContext) admitted.hostContext = hostContext;
+          } else if (hostContext) {
+            // Operator-shaped continuation without a tracked queue item (for
+            // example a dispatch path that skipped queue admission): the
+            // words after the marker are still the operator's own.
+            const item: Extract<TimelineItem, { kind: "follow-up" }> = {
+              id,
+              kind: "follow-up",
+              nodeId: event.nodeId,
+              state: "dispatched",
+              text: operatorText,
+              hostContext,
+            };
+            timeline.push(item);
+          } else {
+            // Host-authored continuation (goal-loop feedback, retries): not
+            // an operator message — render as a bounded notice, never as a
+            // user bubble and never as a full prompt dump.
+            timeline.push({
+              id,
+              kind: "notice",
+              nodeId: event.nodeId,
+              tone: "info",
+              accent: "turn",
+              title: "Continuation turn",
+              detail: event.prompt.length > 200 ? `${event.prompt.slice(0, 200)}…` : event.prompt,
+            });
+          }
         }
         break;
       case "condition":
@@ -717,6 +908,7 @@ export function deriveRunView(
           nodeId: event.nodeId,
           tone: event.outcome === "error" ? "error" : event.outcome === "exhausted" || event.outcome === "needs-operator" || event.outcome === "unsupported" ? "warning" : "success",
           accent: "loop",
+          verbosity: "narrate",
           title: `Exit ${runtimeNodeLabel(event.loopId)} · ${event.exitLabel ?? event.exitId ?? event.outcome}`,
           detail: [
             `${event.completedIterations} completed iteration${event.completedIterations === 1 ? "" : "s"} · ${event.elapsedMs} ms`,
@@ -732,6 +924,7 @@ export function deriveRunView(
           kind: "notice",
           nodeId: event.nodeId,
           tone: "info",
+          verbosity: "debug",
           title: `Memory recalled · ${event.entries} record${event.entries === 1 ? "" : "s"}`,
           detail: event.preferredModel
             ? `${event.preferredModel} is the current context fit at ${Math.round(event.confidence * 100)}% confidence. ${event.comparisonRecommended ? "A comparison may be valuable." : "Existing evidence is sufficient for this route."}`
@@ -745,6 +938,7 @@ export function deriveRunView(
           kind: "notice",
           nodeId: event.nodeId,
           tone: event.action === "run" ? "success" : "info",
+          verbosity: "debug",
           title: event.action === "run" ? `Selective ${event.stage} comparison completed` : `${event.stage} comparison skipped`,
           detail: [`information value ${Math.round(event.value * 100)}%`, event.reason, event.candidates?.length ? `Candidates: ${event.candidates.join(", ")}` : ""].filter(Boolean).join(" — "),
         });
@@ -756,6 +950,7 @@ export function deriveRunView(
           kind: "notice",
           nodeId: event.nodeId,
           tone: "success",
+          verbosity: "debug",
           title: `${event.action === "updated" ? "Updated durable knowledge" : "Created durable knowledge"} · ${event.title}`,
           detail: [
             event.kind.replace(/-/g, " "),
@@ -773,6 +968,7 @@ export function deriveRunView(
           kind: "notice",
           nodeId: event.nodeId,
           tone: event.action === "run" ? "success" : "info",
+          verbosity: "debug",
           title: event.action === "run" ? `Reflection consolidated ${event.entries} durable insight${event.entries === 1 ? "" : "s"}` : "Reflection not due",
           detail: `${event.observations} new observations — ${event.reason}`,
         });
@@ -1143,33 +1339,45 @@ export function deriveRunView(
           detail: `${event.kind.replace("_", " ")} · ${event.sourceFromSeq > event.sourceToSeq ? "empty native base" : `events ${event.sourceFromSeq}–${event.sourceToSeq}`} · revision ${event.contextRevisionId}`,
         });
         break;
-      case "prompt-queue":
+      case "prompt-queue": {
         breakStreamingGroups();
-        timeline.push({
+        const existing = event.queueItemId ? followUps.get(event.queueItemId) : undefined;
+        if (existing) {
+          if (event.action === "admitted") {
+            existing.state = "admitted";
+            if (event.turnId) existing.turnId = event.turnId;
+          } else if (event.action === "cancelled") {
+            existing.state = "cancelled";
+          }
+          break;
+        }
+        const item: Extract<TimelineItem, { kind: "follow-up" }> = {
           id,
-          kind: "notice",
+          kind: "follow-up",
           nodeId: event.nodeId,
-          tone: event.action === "cancelled" ? "warning" : "info",
-          accent: "queue",
-          title: event.action === "enqueued"
-            ? `Queued follow-up #${event.ordinal}`
-            : event.action === "admitted"
-              ? `Admitted queued follow-up #${event.ordinal}`
-              : `Cancelled queued follow-up #${event.ordinal}`,
-          detail: event.turnId ? `Turn ${event.turnId}` : `Queue item ${event.queueItemId}`,
-        });
+          queueItemId: event.queueItemId,
+          ordinal: event.ordinal,
+          state: event.action === "enqueued" ? "queued" : event.action === "admitted" ? "admitted" : "cancelled",
+          ...(event.turnId ? { turnId: event.turnId } : {}),
+        };
+        if (event.queueItemId) followUps.set(event.queueItemId, item);
+        timeline.push(item);
         break;
-      case "queue-state":
+      }
+      case "queue-state": {
         breakStreamingGroups();
+        const card = queueStateNotice(event);
         timeline.push({
           id,
           kind: "notice",
-          tone: event.admission === "eligible" ? "success" : "warning",
+          tone: card.tone,
           accent: "queue",
-          title: event.mode === "paused" ? "Queue admissions paused" : "Queue admissions resumed",
-          detail: event.reason?.replace(/_/g, " "),
+          verbosity: "narrate",
+          title: card.title,
+          ...(card.detail ? { detail: card.detail } : {}),
         });
         break;
+      }
       case "turn-state": {
         breakStreamingGroups();
         if (!statusBeforeTurn.has(event.turnId)) statusBeforeTurn.set(event.turnId, runEndStatus);

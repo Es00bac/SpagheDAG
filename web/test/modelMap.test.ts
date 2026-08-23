@@ -172,6 +172,9 @@ test("model-map and synthesis-judge ports match the server contract exactly", ()
     { id: "synthesis", direction: "output", channel: "data", dataType: "synthesis", label: "synthesis" },
     { id: "text", direction: "output", channel: "data", dataType: "text", label: "synthesized text" },
     { id: "assessment", direction: "output", channel: "data", dataType: "assessment", label: "assessment" },
+    // Lane A queue-growth contract (plan §5.3): accepted synthesis workItems
+    // append to the typed work queue.
+    { id: "workItems", direction: "output", channel: "data", dataType: { kind: "list", item: "text" }, label: "decomposed work items" },
     { id: "selectedModel", direction: "output", channel: "data", dataType: "model-candidate", label: "selected judge" },
   ]);
 });

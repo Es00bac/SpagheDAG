@@ -336,6 +336,7 @@ Headless options:
   --plugins <enabled|none>                task-frozen plugin selection
   --plugin <stable-uuid>                  repeatable explicit plugin selection
   --output <human|jsonl|final>            streamed text, v1 envelopes, or final output only
+  --lane-tags                             prefix human stdout text with [node-id] at lane switches
   --timeout <seconds>                     wall limit; owned enqueue gets exact cancel/interrupt cleanup
   --json                                  stream unchanged v1 task-event envelopes as JSONL
   --json-legacy                           legacy raw JSONL (mutually exclusive with --json)
@@ -524,6 +525,7 @@ async function main(): Promise<void> {
         'event-ref': { type: 'string', multiple: true },
         json: { type: 'boolean', default: false },
         'json-legacy': { type: 'boolean', default: false },
+        'lane-tags': { type: 'boolean', default: false },
         all: { type: 'boolean', default: false },
         archived: { type: 'boolean', default: false },
         force: { type: 'boolean', default: false },
@@ -1614,6 +1616,7 @@ async function main(): Promise<void> {
               json: values.json as boolean,
               jsonLegacy: values['json-legacy'] as boolean,
               output: output as 'human' | 'jsonl' | 'final' | undefined,
+              laneTags: values['lane-tags'] as boolean,
               timeoutMs,
               signal: signalController.signal,
               commandId: values['command-id'] as string | undefined,
@@ -1941,6 +1944,7 @@ async function main(): Promise<void> {
     || values.timeout
     || values.json
     || values['json-legacy']
+    || values['lane-tags']
     || values['command-id']
     || values.skill
     || values.command
@@ -2012,6 +2016,7 @@ async function main(): Promise<void> {
         json: values.json as boolean,
         jsonLegacy: values['json-legacy'] as boolean,
         output: output as 'human' | 'jsonl' | 'final' | undefined,
+        laneTags: values['lane-tags'] as boolean,
         timeoutMs,
         signal: signalController.signal,
         approval: approval as 'allow' | 'ask' | 'deny' | 'auto' | undefined,

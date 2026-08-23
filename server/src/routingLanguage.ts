@@ -38,7 +38,7 @@ export const ROUTING_CONFIG_ROOT_KEYS = [
   "permissionPolicy", "sessionMode", "browserMode", "extensionIds", "extensionArgs",
   "implicitExtensions", "mcpServers", "workspaceIsolation", "classes", "classifierModel",
   "condition", "strategy", "maxParallel", "fanoutFailurePolicy", "maxWaves",
-  "independentReview", "literalType", "literalValue", "typedList", "listUpdate",
+  "independentReview", "maxGoalContinuations", "literalType", "literalValue", "typedList", "listUpdate",
   "listSelect", "listSlice", "envelope", "envelopeGet", "factGate", "loopState",
   "loopPlan", "loopPlanGate", "loop", "comparison", "logic", "providerState", "cases",
   "memoryRecall", "modelFit", "modelMap", "verdictRouter", "rubricExaminer",
@@ -64,6 +64,7 @@ export const ROUTING_COMMON_CONFIG_REFERENCE: readonly RoutingConfigReferenceFie
   { path: "strategy", rule: "balanced|quality|throughput" },
   { path: "maxParallel/fanoutFailurePolicy", rule: "finite concurrency plus fail_fast|collect_all settlement" },
   { path: "maxWaves/independentReview", rule: "finite adaptive revision waves and independent-review toggle" },
+  { path: "maxGoalContinuations", rule: "0..8 bounded same-session goal continuations for execute lanes" },
 ];
 
 const ROUTING_CONFIG_REFERENCE: Partial<Record<NodeType, readonly RoutingConfigReferenceField[]>> = {
@@ -403,10 +404,13 @@ function isRoutingAssessmentValue(value: unknown): value is RoutingAssessmentVal
   const assessment = value as Record<string, unknown>;
   const allowedKeys = new Set([
     "protocol", "version", "assessmentId", "verdict", "score", "reason", "evidence",
-    "objective", "completion", "operatorDecisions",
+    "objective", "completion", "operatorDecisions", "workItems",
   ]);
   const operatorDecisions = Array.isArray(assessment.operatorDecisions)
     ? assessment.operatorDecisions
+    : undefined;
+  const workItems = Array.isArray(assessment.workItems)
+    ? assessment.workItems as unknown[]
     : undefined;
   return Object.keys(assessment).every((key) => allowedKeys.has(key))
     && assessment.protocol === "spaghedag.assessment"
@@ -420,6 +424,10 @@ function isRoutingAssessmentValue(value: unknown): value is RoutingAssessmentVal
       || (operatorDecisions.length <= 32
         && operatorDecisions.every(isRoutingOperatorDecision)
         && new Set(operatorDecisions.map((item) => (item as { id: string }).id)).size === operatorDecisions.length))
+    && (workItems === undefined
+      || (workItems.length <= 16
+        && workItems.every((item) => typeof item === "string" && Boolean(item.trim()) && Buffer.byteLength(item) <= 2_000)
+        && new Set(workItems).size === workItems.length))
     && typeof assessment.reason === "string" && Boolean(assessment.reason.trim()) && Buffer.byteLength(assessment.reason) <= 4_000
     && Array.isArray(assessment.evidence) && assessment.evidence.length <= 64
     && assessment.evidence.every(isRoutingEvidenceRef)
@@ -520,9 +528,12 @@ export function getRoutingPorts(node: GraphNode): RoutingPort[] {
     }
     case "list-update": {
       const itemType = configuredItemType(node.config.listUpdate?.itemType);
+      // `append-all` consumes a whole typed list on the item port so a queue
+      // can grow by an entire decomposition in one committed version.
+      const appendAll = node.config.listUpdate?.operation === "append-all";
       return [
         dataInput("list", "list", listType(itemType)),
-        dataInput("item", "item", itemType),
+        dataInput("item", appendAll ? "items" : "item", appendAll ? listType(itemType) : itemType),
         dataInput("condition", "when", "boolean", false),
         dataOutput("list", "updated list", listType(itemType)),
         dataOutput("changed", "changed", "boolean"),
@@ -742,6 +753,7 @@ export function getRoutingPorts(node: GraphNode): RoutingPort[] {
         dataOutput("synthesis", "synthesis", "synthesis"),
         dataOutput("text", "synthesized text", "text"),
         dataOutput("assessment", "assessment", "assessment"),
+        dataOutput("workItems", "decomposed work items", listType("text")),
         dataOutput("selectedModel", "selected judge", "model-candidate"),
       ];
     case "condition":
@@ -1012,10 +1024,10 @@ function collectionConfigIssue(node: GraphNode): string | undefined {
     case "list-update":
       if (!node.config.listUpdate
         || !validConfiguredItemType(node.config.listUpdate.itemType)
-        || !(["append", "prepend", "remove-first", "remove-all"] as const).includes(node.config.listUpdate.operation)
+        || !(["append", "prepend", "append-all", "remove-first", "remove-all"] as const).includes(node.config.listUpdate.operation)
         || (node.config.listUpdate.match !== undefined
           && !(["deep-equal", "text-case-insensitive"] as const).includes(node.config.listUpdate.match))) {
-        return "configure a typed append, prepend, remove-first, or remove-all operation";
+        return "configure a typed append, prepend, append-all, remove-first, or remove-all operation";
       }
       break;
     case "list-select":
@@ -1449,6 +1461,16 @@ export function validateRoutingGraph(graph: Graph): GraphDiagnostic[] {
       severity: "error",
       code: "fanout-policy-required",
       message: `${node.label}: Fan-out requires maxParallel 1-16 and an explicit fail_fast or collect_all policy.`,
+      nodeId: node.id,
+    });
+    if (node.config.maxGoalContinuations !== undefined && (
+      !Number.isSafeInteger(node.config.maxGoalContinuations)
+      || node.config.maxGoalContinuations < 0
+      || node.config.maxGoalContinuations > 8
+    )) diagnostics.push({
+      severity: "error",
+      code: "goal-continuations-bounded",
+      message: `${node.label}: maxGoalContinuations must be a whole number from 0 to 8.`,
       nodeId: node.id,
     });
     const collectionIssue = collectionConfigIssue(node);

@@ -1087,6 +1087,148 @@ test('current pending approval is reconciled, while the accepted task is not sto
   }
 });
 
+test('approval dead-end prints one actionable stderr resume line and keeps stdout pure', async () => {
+  const requestId = 'current-request';
+  const server = await harness({
+    approvals: [{ requestId, runId: 'ignored-by-client-filter', status: 'pending' }],
+    events: [{
+      type: 'approval-request', requestId, nodeId: 'execute', sessionId: 'session-current',
+      toolCall: {}, options: [],
+    }],
+  });
+  const io = sinks();
+  try {
+    assert.equal(await runHeadless({
+      server: server.url,
+      prompt: 'work',
+      model: 'glm:test',
+      cwd: '/tmp',
+      timeoutMs: 500,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    }), CLI_EXIT_CODE.APPROVAL_REQUIRED);
+    const runId = server.lastStart?.taskId ?? '';
+    assert.ok(runId, 'the task start reached the harness');
+    assert.match(io.err(), new RegExp(`task ${runId} requires operator approval; task remains pending`));
+    assert.match(
+      io.err(),
+      new RegExp(`approve in the web UI or TUI \\(/approve ${requestId} <option-id>\\), then attach with: spaghedag --resume ${runId}`),
+    );
+    // Exactly one actionable line; never spammed per event.
+    assert.equal(io.err().match(/spaghedag --resume/g)?.length, 1);
+    assert.equal(io.out(), '');
+    assert.equal(server.stops, 0);
+  } finally {
+    await server.close();
+  }
+});
+
+test('--json emits the approval-pending envelope on stdout before the stream closes', async () => {
+  const requestId = 'json-request';
+  const server = await harness({
+    approvals: [{ requestId, runId: 'ignored-by-client-filter', status: 'pending' }],
+    events: [{
+      type: 'approval-request', requestId, nodeId: 'execute', sessionId: 'session-current',
+      toolCall: {}, options: [{ optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }],
+    }],
+  });
+  const io = sinks();
+  try {
+    assert.equal(await runHeadless({
+      server: server.url,
+      prompt: 'work',
+      model: 'glm:test',
+      cwd: '/tmp',
+      json: true,
+      timeoutMs: 500,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    }), CLI_EXIT_CODE.APPROVAL_REQUIRED);
+    const lines = io.out().trim().split('\n').map((line) => JSON.parse(line) as {
+      protocol: string;
+      type: string;
+      payload: { requestId?: string };
+    });
+    assert.ok(lines.length > 0);
+    assert.ok(lines.every((line) => line.protocol === TASK_EVENT_PROTOCOL));
+    assert.equal(lines.at(-1)?.type, 'approval-request');
+    assert.equal(lines.at(-1)?.payload.requestId, requestId);
+    assert.match(io.err(), /task remains pending/);
+    assert.match(io.err(), /spaghedag --resume /);
+  } finally {
+    await server.close();
+  }
+});
+
+test('a waiting_approval final state prints the same actionable resume line', async () => {
+  const requestId = 'waiting-request';
+  const server = await harness({
+    attach: { id: 'waiting-task', status: 'waiting_approval', events: [] },
+    approvals: [{ requestId, runId: 'waiting-task', status: 'pending' }],
+    socketCloseDelayMs: 10,
+  });
+  const io = sinks();
+  try {
+    assert.equal(await runHeadless({
+      server: server.url,
+      resume: 'waiting-task',
+      timeoutMs: 500,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    }), CLI_EXIT_CODE.APPROVAL_REQUIRED);
+    assert.match(io.err(), /task waiting-task requires operator approval; task remains pending/);
+    assert.match(
+      io.err(),
+      new RegExp(`approve in the web UI or TUI \\(/approve ${requestId} <option-id>\\), then attach with: spaghedag --resume waiting-task`),
+    );
+    assert.equal(io.out(), '');
+  } finally {
+    await server.close();
+  }
+});
+
+test('human stdout is byte-identical by default and [node]-tagged at lane switches with --lane-tags', async () => {
+  const events: EventPayload[] = [
+    { type: 'text', nodeId: 'plan', delta: 'planning ' },
+    { type: 'text', nodeId: 'plan', delta: 'more ' },
+    { type: 'text', nodeId: 'execute', delta: 'doing' },
+    { type: 'run-end', status: 'ok', finalOutput: 'planning more doing', totalUsage: {} },
+  ];
+  const plain = await harness({ events });
+  const plainIo = sinks();
+  try {
+    assert.equal(await runHeadless({
+      server: plain.url,
+      prompt: 'work',
+      model: 'glm:test',
+      cwd: '/tmp',
+      stdout: plainIo.stdout,
+      stderr: plainIo.stderr,
+    }), CLI_EXIT_CODE.SUCCESS);
+    assert.equal(plainIo.out(), 'planning more doing');
+  } finally {
+    await plain.close();
+  }
+
+  const tagged = await harness({ events });
+  const taggedIo = sinks();
+  try {
+    assert.equal(await runHeadless({
+      server: tagged.url,
+      prompt: 'work',
+      model: 'glm:test',
+      cwd: '/tmp',
+      laneTags: true,
+      stdout: taggedIo.stdout,
+      stderr: taggedIo.stderr,
+    }), CLI_EXIT_CODE.SUCCESS);
+    // Tags appear at lane switches only; consecutive same-node chunks stay untagged.
+    assert.equal(taggedIo.out(), '[plan] planning more [execute] doing');
+  } finally {
+    await tagged.close();
+  }
+});
+
 test('terminal/current outcomes map provider limit, run failure, timeout, and recoverable stop', async () => {
   const cases: Array<{ events: EventPayload[]; expected: number }> = [
     {

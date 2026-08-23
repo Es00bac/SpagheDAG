@@ -10,7 +10,6 @@ import {
   filterExtensionEntries,
   formatExtensionBytes,
   projectExtensionCatalog,
-  shortExtensionDigest,
 } from "../extensions";
 import type {
   ExtensionCatalog,
@@ -19,6 +18,7 @@ import type {
   ExtensionInvocationRecord,
   WsEvent,
 } from "../types";
+import { EvidenceDisclosure } from "./ComposerChrome";
 
 type CatalogDelivery = Extract<WsEvent, { type: "extension-catalog-delivery" }>;
 export type InvocationEvent = Extract<WsEvent, { type: "extension-invocation" }>;
@@ -332,8 +332,11 @@ export function ExtensionWorkbench({
           <div><span>Captured</span><strong>{capturedTime(catalog.capturedAt)}</strong></div>
           <div><span>Catalog</span><strong>{view.skills} skills · {view.commands} commands</strong></div>
           <div><span>Available</span><strong>{view.enabled} enabled · {view.invalid} invalid</strong></div>
-          <div><span>Digest</span><code title={catalog.digest}>{shortExtensionDigest(catalog.digest)}</code></div>
         </div>
+        <EvidenceDisclosure label="Evidence">
+          <div className="extension-evidence-row"><span>Catalog digest</span><code title={catalog.digest}>{catalog.digest}</code></div>
+          <div className="extension-evidence-row"><span>Admission bounds</span><span>{catalog.limits.maxEntries} definitions · {catalog.limits.maxFilesPerBundle} files / bundle · {formatExtensionBytes(catalog.limits.maxBundleBytes)} / bundle · {catalog.limits.maxImplicitInvocations} implicit / turn</span></div>
+        </EvidenceDisclosure>
         <div className="extension-invariance-note">
           <span aria-hidden="true">◇</span>
           <p>{catalog.frozen
@@ -391,7 +394,7 @@ export function ExtensionWorkbench({
             <>
               <header className="extension-detail-header">
                 <span className="extension-entry-icon" aria-hidden="true">{selected.kind === "skill" ? "@" : "/"}</span>
-                <div><span>{selected.kind}</span><h3>{selected.name}</h3><code>{selected.id}</code></div>
+                <div><span>{selected.kind}</span><h3>{selected.name}</h3></div>
                 <button className="button button-primary" disabled={!invocable(selected).allowed} title={invocable(selected).reason} onClick={() => onStage(selected)}>Stage {selected.kind}</button>
               </header>
               <div className="extension-badge-line">
@@ -419,9 +422,14 @@ export function ExtensionWorkbench({
                 <div><dt>Arguments</dt><dd>{selected.argumentHint || "No hint"} · {selected.argumentDialect}</dd></div>
                 <div><dt>Applies to</dt><dd><code>{selected.appliesTo}</code></dd></div>
                 <div><dt>Source</dt><dd><code>{selected.displayPath}</code></dd></div>
-                <div><dt>Entry</dt><dd>{formatExtensionBytes(selected.entryBytes)} · <code title={selected.entrySha256}>{shortExtensionDigest(selected.entrySha256)}</code></dd></div>
-                <div><dt>Bundle</dt><dd>{formatExtensionBytes(selected.resources.reduce((sum, resource) => sum + resource.bytes, 0))} · <code title={selected.bundleSha256}>{shortExtensionDigest(selected.bundleSha256)}</code></dd></div>
+                <div><dt>Entry</dt><dd>{formatExtensionBytes(selected.entryBytes)}</dd></div>
+                <div><dt>Bundle</dt><dd>{formatExtensionBytes(selected.resources.reduce((sum, resource) => sum + resource.bytes, 0))} · {selected.resources.length} file{selected.resources.length === 1 ? "" : "s"}</dd></div>
               </dl>
+              <EvidenceDisclosure label="Evidence">
+                <div className="extension-evidence-row"><span>Extension ID</span><code title={selected.id}>{selected.id}</code></div>
+                <div className="extension-evidence-row"><span>Entry SHA-256</span><code title={selected.entrySha256}>{selected.entrySha256}</code></div>
+                <div className="extension-evidence-row"><span>Bundle SHA-256</span><code title={selected.bundleSha256}>{selected.bundleSha256}</code></div>
+              </EvidenceDisclosure>
 
               {selected.resources.some((resource) => resource.kind === "script" || resource.delivery === "blocked") && (
                 <div className="extension-safety-note" role="note"><span>!</span><p><strong>Selection never auto-executes scripts or dynamic shell.</strong> Script bytes are withheld from the frozen extension payload. A downstream coding harness may still reach a live project script through its ordinary workspace tools; check the ambient-control evidence and normal permission policy.</p></div>

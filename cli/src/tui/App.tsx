@@ -145,7 +145,7 @@ import {
   presentTaskEvent,
   TUI_STAGE_COLORS,
 } from './eventView.js';
-import { routeTuiCtrlC } from './inputRouting.js';
+import { routeApprovalQuickSelect, routeTuiCtrlC } from './inputRouting.js';
 import {
   ComposerDraftStore,
   composerScopeKey,
@@ -153,8 +153,9 @@ import {
   type LockedSteerDraft,
 } from './drafts.js';
 import {
-  newestUsableSession,
   appendBoundedLiveText,
+  defaultFlowTemplate,
+  preferredContinuationSession,
   selectedTaskFromRun,
   TaskEventLru,
   taskStatusIsActive,
@@ -230,7 +231,7 @@ const HELP_LINES: Array<[string, string]> = [
   ['/permission <ask|allow|deny|auto>', 'direct-model ACP permission policy'],
   ['/attach <kind> <value>', 'stage file/folder/upload/image/diff/task/event context'],
   ['/attachments · /detach <index|all>', 'inspect or remove staged prompt references'],
-  ['/approvals · /approve <id> <option> · /reject <id>', 'handle ACP permission requests'],
+  ['/approvals · /approve <id> <option> · /reject <id>', 'handle ACP permission requests (keys 1-9 quick-select the oldest)'],
   ['/event <seq|latest>', 'expand a compact v1 event payload from this attachment'],
   ['/instructions [task-id]', 'inspect ordered frozen instruction provenance'],
   ['/instruction <index|id>', 'expand one source from the last/selected task snapshot'],
@@ -1277,6 +1278,19 @@ export function App({ server }: { server: string }) {
     });
   };
 
+  const resolveApprovalOption = async (requestId: string, optionId: string): Promise<void> => {
+    const approval = approvals.find((item) => item.requestId === requestId);
+    if (!approval) throw new Error(`pending approval ${requestId} is not attached to this TUI`);
+    const command = await commands.forTask(approval.taskId, {
+      type: 'approval.resolve',
+      requestId,
+      optionId,
+    });
+    addLine(`approval ${requestId} resolved · command ${command.envelope.commandId}`, {
+      color: 'green',
+    });
+  };
+
   useInput((_ch, key) => {
     if (foregroundTerminalId) {
       const session = terminalSessionsRef.current[foregroundTerminalId];
@@ -1343,6 +1357,24 @@ export function App({ server }: { server: string }) {
         const edited = updatePickerSearch(picker.query, 'append', _ch);
         if (edited.query !== picker.query) setPicker({ ...picker, query: edited.query, selected: 0 });
       }
+      return;
+    }
+    const quickSelect = routeApprovalQuickSelect(
+      _ch,
+      approvals,
+      composeLines === null && input.length === 0,
+    );
+    if (quickSelect.action === 'resolve') {
+      void resolveApprovalOption(quickSelect.requestId, quickSelect.optionId).catch((error: unknown) => {
+        addLine(error instanceof Error ? error.message : String(error), { color: 'red' });
+      });
+      return;
+    }
+    if (quickSelect.action === 'unavailable') {
+      addLine(
+        `oldest pending approval has ${quickSelect.optionCount} option(s); use /approve <request-id> <option-id> to choose explicitly`,
+        { color: 'yellow' },
+      );
       return;
     }
     if (key.ctrl && _ch === 'p') {
@@ -1627,12 +1659,30 @@ export function App({ server }: { server: string }) {
   };
 
   const startRun = async (prompt: string): Promise<boolean> => {
-    if (!mode) {
-      addLine('pick a target first: /model <provider> <model> [effort] or /graph <name-or-id>', {
-        color: 'yellow',
-      });
-      return false;
+    let chosenMode = mode;
+    if (!chosenMode) {
+      // Web parity: a plain first prompt starts on the same default adaptive
+      // flow the web console seeds; explicit /model and /graph still override.
+      try {
+        const { templates } = await loadLists();
+        const initial = defaultFlowTemplate(templates);
+        if (!initial) throw new Error('this server advertises no builtin flow templates');
+        chosenMode = { kind: 'graph', id: initial.id, name: initial.name };
+        setMode(chosenMode);
+        addLine(
+          `no /model or /graph chosen · starting on the default flow ${initial.name} (${initial.id})`,
+          { dimColor: true },
+        );
+      } catch (error) {
+        addLine(
+          `could not load the default flow: ${error instanceof Error ? error.message : String(error)}`
+            + ' · pick a target first: /model <provider> <model> [effort] or /graph <name-or-id>',
+          { color: 'yellow' },
+        );
+        return false;
+      }
     }
+    const resolvedMode = chosenMode;
     if (!cwd && !project) {
       addLine(
         `${projectIssue ?? 'workspace is unbound'}; select a trusted /project or set an explicit /cwd before running`,
@@ -1644,9 +1694,9 @@ export function App({ server }: { server: string }) {
       ? { cwd }
       : { projectId: project!.id };
     let payload: Omit<Extract<TaskCommandIntent, { type: 'task.start' }>, 'type'> =
-      mode.kind === 'direct'
-        ? { graph: directGraph(mode.provider, mode.model, mode.effort, permissionPolicy), prompt, ...workspace }
-        : { graphId: mode.id, prompt, ...workspace };
+      resolvedMode.kind === 'direct'
+        ? { graph: directGraph(resolvedMode.provider, resolvedMode.model, resolvedMode.effort, permissionPolicy), prompt, ...workspace }
+        : { graphId: resolvedMode.id, prompt, ...workspace };
     let id: string;
     let commandId: string;
     let stagedMcp: McpSelection | undefined;
@@ -1674,14 +1724,14 @@ export function App({ server }: { server: string }) {
         stagedPlugins = local.envelope.intent.plugins;
       } else {
         const hasExtensionControl = stagedExtensions.length > 0 || stagedDraft.implicitSkillsTouched;
-        let graphForProfilePreflight = mode.kind === 'direct'
+        let graphForProfilePreflight = resolvedMode.kind === 'direct'
           ? payload.graph
           : [...(listsRef.current.graphs ?? []), ...(listsRef.current.templates ?? [])]
-              .find((item) => item.id === mode.id);
-        if (!graphForProfilePreflight && mode.kind === 'graph') {
+              .find((item) => item.id === resolvedMode.id);
+        if (!graphForProfilePreflight && resolvedMode.kind === 'graph') {
           const lists = await loadLists();
           graphForProfilePreflight = [...lists.graphs, ...lists.templates]
-            .find((item) => item.id === mode.id);
+            .find((item) => item.id === resolvedMode.id);
         }
         if (!graphForProfilePreflight) {
           throw new Error('selected graph is no longer visible; choose it again before exact Agent Profile preflight');
@@ -1827,7 +1877,7 @@ export function App({ server }: { server: string }) {
       let backend = 'queued session';
       if (!nodeId) {
         const sessions = await api.acpSessions(selected.id);
-        const session = newestUsableSession(sessions);
+        const session = preferredContinuationSession(sessions);
         if (!session) {
           throw new Error(
             `selected task ${selected.id} has no usable ACP session; use /new <prompt> or /run <prompt> for a fresh task`,
@@ -3534,11 +3584,16 @@ export function App({ server }: { server: string }) {
         if (approvals.length === 0) addLine('(no pending approvals)', { dimColor: true });
         for (const approval of approvals) {
           addLine(`  ${approval.requestId}  node ${approval.nodeId}`);
-          for (const option of approval.options) {
-            addLine(`    ${option.optionId.padEnd(28)} ${option.name} (${option.kind})`, {
+          approval.options.forEach((option, index) => {
+            addLine(`    ${index + 1}) ${option.optionId.padEnd(28)} ${option.name} (${option.kind})`, {
               dimColor: true,
             });
-          }
+          });
+        }
+        if (approvals.length > 0) {
+          addLine('keys 1-9 with an empty composer resolve the oldest request; /approve <request-id> <option-id> reaches any', {
+            dimColor: true,
+          });
         }
         break;
       case 'skills':
@@ -3826,16 +3881,7 @@ export function App({ server }: { server: string }) {
           break;
         }
         try {
-          const approval = approvals.find((item) => item.requestId === requestId);
-          if (!approval) throw new Error(`pending approval ${requestId} is not attached to this TUI`);
-          const command = await commands.forTask(approval.taskId, {
-            type: 'approval.resolve',
-            requestId,
-            optionId,
-          });
-          addLine(`approval ${requestId} resolved · command ${command.envelope.commandId}`, {
-            color: 'green',
-          });
+          await resolveApprovalOption(requestId, optionId);
         } catch (err) {
           addLine(err instanceof Error ? err.message : String(err), { color: 'red' });
         }
@@ -4527,6 +4573,24 @@ export function App({ server }: { server: string }) {
         <Box borderStyle="round" borderColor={liveColor} flexDirection="column" paddingX={1}>
           <Text color={liveColor} dimColor>{liveNode ? `streaming node ${liveNode} · v1 seq ${lastSeq}` : `connecting · after seq ${lastSeq}`}</Text>
           <Text color={liveColor}>{live || ' '}</Text>
+        </Box>
+      ) : null}
+
+      {approvals.length > 0 && approvals[0] ? (
+        <Box borderStyle="round" borderColor={TUI_STAGE_COLORS.routing} flexDirection="column" paddingX={1}>
+          <Text color={TUI_STAGE_COLORS.routing} bold>
+            {`approval pending · ${approvals[0].requestId} · node ${approvals[0].nodeId}${approvals.length > 1 ? ` · +${approvals.length - 1} more` : ''}`}
+          </Text>
+          {approvals[0].options.slice(0, 9).map((option, index) => (
+            <Text key={option.optionId} color={TUI_STAGE_COLORS.routing}>
+              {`  ${index + 1}) ${option.name} (${option.kind})`}
+            </Text>
+          ))}
+          <Text dimColor>
+            {approvals[0].options.length > 0
+              ? `press 1-${Math.min(9, approvals[0].options.length)} with an empty composer to resolve the oldest request · /approve <request-id> <option-id> for any other`
+              : `no options advertised · /reject ${approvals[0].requestId}`}
+          </Text>
         </Box>
       ) : null}
 

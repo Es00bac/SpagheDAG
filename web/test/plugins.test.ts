@@ -516,7 +516,7 @@ test("plugin workbench keeps registry, authorization, materialization, admission
     onMutate: async () => false,
     onReconcile: async () => undefined,
   }));
-  assert.match(frozen, /Immutable selected-only admission snapshot/);
+  assert.match(frozen, /1 selected · immutable admission snapshot/);
   assert.match(frozen, /Admission is not activation/);
   assert.match(frozen, /Five truths stay separate/);
   assert.match(frozen, /Session configured/);

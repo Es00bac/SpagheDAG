@@ -1569,6 +1569,15 @@ export interface RoutingAssessmentValue {
   completion?: "delivered" | "advisory";
   /** Synthesis-judge v2: decisions the output explicitly defers to the operator. */
   operatorDecisions?: OperatorDecision[];
+  /**
+   * Synthesis-judge v3: the work this judgement decomposed the task into.
+   * Appended to the flow's typed work queue so the outer loop iterates a
+   * growing, visible list instead of one monolithic item. Bounded at 16 items
+   * of at most 2,000 characters each, and validated fail-closed: a malformed
+   * decomposition rejects the whole envelope rather than growing the queue
+   * with guesses.
+   */
+  workItems?: string[];
 }
 
 export interface OperatorDecision {
@@ -1769,6 +1778,14 @@ export interface GraphNodeConfig {
   fanoutFailurePolicy?: "fail_fast" | "collect_all";
   maxWaves?: number;
   independentReview?: boolean;
+  /**
+   * Bounded same-session goal continuations for this node's execute lanes: how
+   * many times the host may say "the artifacts still do not exist; continue"
+   * to the same provider session before the attempt trail goes to the
+   * operator. Separate from the provider-limit continuation budget. Default 3,
+   * hard-capped at 8, posture-patchable.
+   */
+  maxGoalContinuations?: number;
   // Typed routing-language nodes. These nodes are evaluated lazily from data
   // edges when a control node (branch/switch) needs their value.
   literalType?: RoutingAtomicDataType;
@@ -1782,7 +1799,12 @@ export interface GraphNodeConfig {
   };
   listUpdate?: {
     itemType: RoutingValueDataType | "any";
-    operation: "append" | "prepend" | "remove-first" | "remove-all";
+    /**
+     * `append-all` takes a typed LIST on the item port and appends every
+     * element, so a queue can grow by a whole decomposition in one committed
+     * version instead of one node per item.
+     */
+    operation: "append" | "prepend" | "append-all" | "remove-first" | "remove-all";
     match?: "deep-equal" | "text-case-insensitive";
   };
   listSelect?: {
@@ -2047,6 +2069,7 @@ export interface Graph {
 export type FlowEvolutionPolicy = "manual" | "tuned" | "autonomous";
 export type FlowRevisionAuthor =
   | { kind: "operator" }
+  | { kind: "deploy" }
   | { kind: "steward"; taskId: string }
   | { kind: "designer"; taskId: string };
 

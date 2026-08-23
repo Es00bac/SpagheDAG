@@ -7,8 +7,8 @@ import {
   instructionScopeLabel,
   instructionTargetLabel,
   projectInstructionSnapshot,
-  shortInstructionDigest,
 } from "../instructions";
+import { EvidenceDisclosure } from "./ComposerChrome";
 import type { RunInstructionResolution, WsEvent } from "../types";
 
 type InstructionDelivery = Extract<WsEvent, { type: "instruction-delivery" }>;
@@ -155,10 +155,7 @@ export function InstructionWorkbench({
       <section className="instruction-workbench instruction-empty" aria-labelledby="instruction-panel-title">
         <span className="instruction-empty-mark" aria-hidden="true">○</span>
         <h2 id="instruction-panel-title">No frozen instruction snapshot</h2>
-        <p>
-          This legacy task predates durable instruction capture. SpagheDAG cannot prove which ambient files,
-          if any, its models may have read, so this is intentionally not shown as a successful snapshot.
-        </p>
+        <p>Legacy task — instruction capture predates this task, so delivery cannot be proven.</p>
         <button className="button button-secondary" disabled={loading} onClick={() => void load()}>
           {loading ? "Checking…" : "Check again"}
         </button>
@@ -183,8 +180,11 @@ export function InstructionWorkbench({
           <div><span>Captured</span><strong>{capturedTime(resolution.capturedAt)}</strong></div>
           <div><span>Sources</span><strong>{view.sources.length}</strong></div>
           <div><span>Captured text</span><strong>{formatInstructionBytes(view.totalBytes)}</strong></div>
-          <div><span>Digest</span><code title={resolution.digest}>{shortInstructionDigest(resolution.digest)}</code></div>
         </div>
+        <EvidenceDisclosure label="Evidence">
+          <div className="instruction-evidence-row"><span>Snapshot digest</span><code title={resolution.digest}>{resolution.digest}</code></div>
+          <div className="instruction-evidence-row"><span>Capture bounds</span><span>{resolution.limits.maxFiles} files · {formatInstructionBytes(resolution.limits.maxFileBytes)} / file · {formatInstructionBytes(resolution.limits.maxTotalBytes)} total</span></div>
+        </EvidenceDisclosure>
         <div className="instruction-invariance-note">
           <span aria-hidden="true">◇</span>
           <p>

@@ -440,7 +440,7 @@ test("profile lifecycle events and live views preserve exact frozen identity wit
 
   const snapshot = parseTaskAgentProfileCatalog(frozenTask(), "task/profiles");
   const panel = renderToStaticMarkup(React.createElement(TaskAgentProfilePanel, { catalog: snapshot, loading: false, onRefresh: () => undefined }));
-  assert.match(panel, /Immutable selected revisions/);
+  assert.match(panel, /2 profiles · 2 lane bindings · immutable snapshot/);
   assert.match(panel, /2<\/strong><\/article><article><span>Lane bindings/);
   assert.match(panel, /requirements were verified as subsets/i);
   assert.match(panel, /Historical reviewer &lt;safe&gt;/);

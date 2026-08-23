@@ -173,6 +173,13 @@ test("synthesis-judge exposes exact typed ports", () => {
     { id: "synthesis", direction: "output", channel: "data", dataType: "synthesis", label: "synthesis" },
     { id: "text", direction: "output", channel: "data", dataType: "text", label: "synthesized text" },
     { id: "assessment", direction: "output", channel: "data", dataType: "assessment", label: "assessment" },
+    {
+      id: "workItems",
+      direction: "output",
+      channel: "data",
+      dataType: { kind: "list", item: "text" },
+      label: "decomposed work items",
+    },
     { id: "selectedModel", direction: "output", channel: "data", dataType: "model-candidate", label: "selected judge" },
   ]);
 });

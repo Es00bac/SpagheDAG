@@ -378,11 +378,23 @@ export function presentTaskEvent(
     case 'queue-state': {
       const mode = stringValue(value.mode, 'running');
       const admission = stringValue(value.admission, 'eligible');
+      const reason = stringValue(value.reason);
+      if (admission === 'blocked') {
+        return {
+          flushLive: true,
+          lines: [{
+            text: `[${seq}] ■ queue BLOCKED · ${reason || 'admission blocked'}`
+              + ` · mode ${mode} · command ${stringValue(value.commandId, '?')}${detailHint(seq)}`,
+            color: TUI_STAGE_COLORS.error,
+            bold: true,
+          }],
+        };
+      }
       return {
         flushLive: true,
         lines: [{
           text: `[${seq}] ${mode === 'paused' ? 'Ⅱ' : '▶'} queue ${mode} · admission ${admission}`
-            + `${stringValue(value.reason) ? ` · ${stringValue(value.reason)}` : ''}`
+            + `${reason ? ` · ${reason}` : ''}`
             + ` · command ${stringValue(value.commandId, '?')}${detailHint(seq)}`,
           color: mode === 'paused' ? TUI_STAGE_COLORS.comparison : TUI_STAGE_COLORS.output,
           bold: true,
@@ -879,21 +891,25 @@ export function presentTaskEvent(
     case 'approval-request': {
       const tool = toolIdentity(value.toolCall);
       const options = Array.isArray(value.options) ? value.options.map(recordOf) : [];
+      const requestId = stringValue(value.requestId, '?');
       return {
         flushLive: true,
         lines: [
           {
-            text: `[${seq}] ⚠ approval · ${stringValue(value.requestId, '?')} · ${nodeId} · ${tool.title}${detailHint(seq)}`,
+            text: `[${seq}] ⚠ approval · ${requestId} · ${nodeId} · ${tool.title}${detailHint(seq)}`,
             color: TUI_STAGE_COLORS.routing,
             bold: true,
           },
-          ...options.map((option) => ({
-            text: `    ${stringValue(option.optionId, '?').padEnd(28)} ${stringValue(option.name, 'option')} (${stringValue(option.kind, 'choice')})`,
+          ...options.map((option, index) => ({
+            text: `    ${index + 1}) ${stringValue(option.optionId, '?').padEnd(28)} ${stringValue(option.name, 'option')} (${stringValue(option.kind, 'choice')})`,
             color: TUI_STAGE_COLORS.routing,
             dimColor: true,
           })),
           {
-            text: `    /approve ${stringValue(value.requestId, '?')} <option-id>  or  /reject ${stringValue(value.requestId, '?')}`,
+            text: options.length > 0
+              ? `    press 1-${Math.min(9, options.length)} with an empty composer for the oldest pending request`
+                + `  ·  /approve ${requestId} <option-id>  or  /reject ${requestId}`
+              : `    /approve ${requestId} <option-id>  or  /reject ${requestId}`,
             color: TUI_STAGE_COLORS.routing,
           },
         ],

@@ -61,13 +61,14 @@ export function ReferenceDeliveryCard({
   const providerModel = [delivery.provider ?? node?.provider, delivery.model ?? node?.model].filter(Boolean).join("/");
   const truncated = delivery.truncated || reference?.snapshot.truncated;
   return (
-    <article className={`reference-delivery-card reference-${delivery.referenceType}`}>
-      <span className="reference-delivery-mark" aria-hidden="true">↗</span>
-      <div>
-        <header>
-          <strong>{delivery.label ?? evidenceLabel(reference, delivery.referenceType)}</strong>
-          <b>{deliveryMode(delivery.mode)}</b>
-        </header>
+    <details className={`reference-delivery-card evidence-line reference-${delivery.referenceType}`}>
+      <summary>
+        <span className="reference-delivery-mark" aria-hidden="true">↗</span>
+        <strong>{delivery.label ?? evidenceLabel(reference, delivery.referenceType)}</strong>
+        <small>{deliveryMode(delivery.mode)}{truncated ? " · truncated" : ""}</small>
+        <b>{node?.label ?? delivery.nodeId}</b>
+      </summary>
+      <div className="evidence-line-body">
         <p>
           Prepared for {node?.label ?? delivery.nodeId}
           {providerModel ? ` · ${providerModel}` : ""}
@@ -75,7 +76,7 @@ export function ReferenceDeliveryCard({
         </p>
         <small>{delivery.reason}</small>
       </div>
-    </article>
+    </details>
   );
 }
 

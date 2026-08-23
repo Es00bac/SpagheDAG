@@ -115,6 +115,14 @@ visible in the flow.
   a chronological transcript; coalesced reasoning; live tool cards; inline
   approvals; route and context status; Markdown output; a follow-up composer;
   and a separate visual workflow editor.
+- Harness-parity composer chrome around one primary input. Compact chips keep
+  task state, active work, elapsed time, queued prompts, pause, and blocked
+  admission visible beside exact pause/interrupt controls. Queue and same-turn
+  steer remain distinct operations; flow, reasoning posture, and
+  Plan/Ask/Auto/Full permission choices sit with the send action; persistent
+  drafts, `@` context, skills/commands, uploads, and frozen extension choices
+  remain part of the same submission. This is interaction parity, not a claim
+  that every provider exposes identical native control.
 - A synchronized **Live Task** canvas projection: the exact durable event path
   lights authored nodes/edges; nested loop breadcrumbs retain activation and
   iteration IDs; committed Loop State shows identity/hash and only exposes a
@@ -213,6 +221,20 @@ visible in the flow.
   versioned `spaghedag.task-events` v1 envelope with stable event, task, turn,
   parent, and sequence identities. Versioned full-transcript task bundles and
   legacy JSON run exports remain available for backup and compatibility.
+- A terminal delivery axis separate from process status: `delivered`,
+  `advisory`, or `needs_operator`, with the host's mutation/terminal/tool-call
+  evidence retained on the run. A blocking operator decision has highest
+  precedence; a graph-recorded delivered loop exit with mutation evidence
+  outranks an older planning-time advisory assessment; and artifact-shaped
+  prose with no mutation cannot become delivered. Unit fixtures and a
+  real-engine, temporary-workspace end-to-end suite pin that precedence. The
+  live acceptance gate remains pending, so an outcome badge is still evidence
+  classification rather than a claim that an artifact-specific test or browser
+  check ran.
+- Code-owned builtin flows register their structural digest in the durable
+  revision ledger at startup under a distinct deploy author. An unchanged
+  release appends nothing; a changed builtin appends one release boundary, so
+  staleness and delivered-rate evidence do not silently cross code revisions.
 - Durable `spaghedag.task-commands` v1 receipts for start, continue, stop,
   verified scheduler recovery, approval decisions, rename, pin, archive, and
   restore. The same command boundary now owns immutable FIFO follow-ups,
@@ -269,8 +291,13 @@ visible in the flow.
   uncertain steer into a queued prompt. Immediate injection is currently
   enabled only for the pinned stock Claude ACP adapter whose `promptRequired`
   contract has been audited fail-closed; other adapters report unsupported.
-  Goal auto-drive, automatic compaction, shared-writable fork, and combined
-  conversation/file rewind remain deliberately unsupported.
+  Artifact goals can issue a bounded same-session continuation to an execute
+  lane that stopped without mutation; exhaustion becomes `needs_operator`.
+  Default follow-ups prefer write-capable seats, and a stale non-resumable
+  session becomes an explicitly framed fresh mission rather than a silent dead
+  queue. General background goal auto-drive, automatic compaction,
+  shared-writable fork, and combined conversation/file rewind remain
+  deliberately unsupported.
 - Immutable execution generations, hashed observational checkpoints, and
   deterministic effect transitions for brokered ACP file writes and mutating
   terminal starts. Unsupported scheduler checkpoints remain
@@ -300,8 +327,18 @@ installed harnesses, not only mocks.
 
 This boundary is also a feature freeze for the original conservation goal.
 The next evidence should come from five ordinary external-project tasks, not
-another parity tranche; the measurement and stop rule are in
+another parity tranche. The binding five-task procedure and acceptance gate are
+in [`docs/PILOT_PROTOCOL.md`](docs/PILOT_PROTOCOL.md); the evidence behind the
+stop rule remains in
 [`docs/DOGFOOD_EVALUATION.md`](docs/DOGFOOD_EVALUATION.md).
+
+The 2026-08-22 AdamOnline benchmark is recorded in
+[`docs/BENCHMARK_SOLAR_SYSTEM.md`](docs/BENCHMARK_SOLAR_SYSTEM.md). It produced
+substantial artifacts but no honest end-to-end delivery: the strongest run
+mutated the workspace and exited its execution loop through `delivered`, was
+mis-stamped `advisory`, and still retained a browser module-resolution defect
+that its model examiner did not catch. The delivery-precedence contract above
+addresses the accounting error, not the missing browser verification.
 
 The embedded Chromium browser is fully usable by the operator while the server
 is running, including tabs, navigation, page text, DOM selection, and captured
@@ -323,6 +360,15 @@ automatic goal drive, and automatic compaction remain later work. None of
 those are silently simulated. See
 [`docs/FEATURE_PARITY.md`](docs/FEATURE_PARITY.md) for the continuing parity
 backlog.
+
+The goal-continuation, executor-targeted reply fallback, blocked-queue
+rendering, builtin-revision registration, and delivery-precedence round has
+cleared its local integration gate: 398 server tests, 226 web tests, and 201 CLI
+tests, plus all three production builds. One server test remains intentionally
+skipped because it requires a live stock-Claude harness. This establishes the
+tested contract, not live acceptance: one real artifact task plus a mid-run
+follow-up must still produce aligned workspace, examiner, evidence, and outcome
+truth before the round is called live-proven.
 
 ## Start it
 

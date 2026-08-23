@@ -1860,6 +1860,34 @@ button.composer-project { cursor: pointer; }
 .evidence-disclosure > summary:hover { color: var(--muted); }
 .evidence-disclosure-body { margin-top: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: #151514; }
 .evidence-disclosure-body .mcp-evidence-row { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; font-size: 9px; color: var(--muted); }
+.evidence-disclosure-body .plugin-evidence-row,
+.evidence-disclosure-body .instruction-evidence-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 2px 0; font-size: 9px; color: var(--muted); }
+.evidence-disclosure-body .plugin-evidence-row span,
+.evidence-disclosure-body .instruction-evidence-row span { flex: none; }
+.plugin-evidence-row code { overflow-wrap: anywhere; }
+.context-revision-evidence { display: grid; gap: 8px; }
+
+/* Transcript header: verbosity selector lives here, never in the composer. */
+.transcript-toolbar { flex: 0 0 auto; display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 5px 2px 2px; }
+.transcript-toolbar-label { color: var(--faint); font-size: 9px; letter-spacing: .08em; text-transform: uppercase; }
+.transcript-verbosity { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 7px; overflow: hidden; }
+.transcript-verbosity button { padding: 2px 9px; border: 0; background: #1d1d1b; color: var(--muted); font-size: 9px; cursor: pointer; }
+.transcript-verbosity button + button { border-left: 1px solid var(--border); }
+.transcript-verbosity button[aria-pressed="true"] { background: #3a3a36; color: var(--text); font-weight: 700; }
+.transcript-verbosity button:hover:not([aria-pressed="true"]) { color: var(--text-soft); }
+
+/* Operator follow-ups render as the operator's own right-aligned message. */
+.timeline .user-message.follow-up { max-width: 640px; }
+.follow-up .message-author { display: flex; justify-content: flex-end; gap: 6px; }
+.follow-up.follow-up-queued { border-style: dashed; opacity: .9; }
+.follow-up.follow-up-cancelled { border-style: dotted; opacity: .7; }
+.follow-up.follow-up-cancelled .message-text { text-decoration: line-through; }
+.follow-up-text-pending { color: var(--faint); font-style: italic; }
+.follow-up-host-context { margin-top: 8px; }
+.follow-up-host-context > summary { color: var(--faint); font-size: 9px; cursor: pointer; letter-spacing: .05em; text-transform: uppercase; }
+.follow-up-host-context > summary:hover { color: var(--muted); }
+.follow-up-host-context pre { margin: 6px 0 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: #151514; color: var(--muted); font-size: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
 details.evidence-line { margin: 0 0 6px; border: 1px solid var(--border); border-radius: 9px; background: #171716; }
 details.evidence-line > summary { display: flex; align-items: center; gap: 8px; padding: 7px 10px; cursor: pointer; list-style: none; color: var(--text-soft); font-size: 10px; }
 details.evidence-line > summary::-webkit-details-marker { display: none; }

@@ -1331,6 +1331,7 @@ export interface RoutingAssessmentValue {
   objective?: "artifact" | "informational";
   completion?: "delivered" | "advisory";
   operatorDecisions?: OperatorDecision[];
+  workItems?: string[];
 }
 export interface RoutingModelFitCandidate {
   provider: ProviderId;
@@ -1457,12 +1458,13 @@ export interface GraphNodeConfig {
   fanoutFailurePolicy?: "fail_fast" | "collect_all";
   maxWaves?: number;
   independentReview?: boolean;
+  maxGoalContinuations?: number;
   literalType?: RoutingAtomicDataType;
   literalValue?: string | number | boolean | Record<string, unknown> | unknown[];
   typedList?: { itemType: RoutingValueDataType | "any"; items: RoutingDataItem[] };
   listUpdate?: {
     itemType: RoutingValueDataType | "any";
-    operation: "append" | "prepend" | "remove-first" | "remove-all";
+    operation: "append" | "prepend" | "append-all" | "remove-first" | "remove-all";
     match?: "deep-equal" | "text-case-insensitive";
   };
   listSelect?: { itemType: RoutingValueDataType | "any"; index?: number; missing?: "unknown" | "error" };
@@ -1636,6 +1638,7 @@ export interface Graph {
 export type FlowEvolutionPolicy = "manual" | "tuned" | "autonomous";
 export type FlowRevisionAuthor =
   | { kind: "operator" }
+  | { kind: "deploy" }
   | { kind: "steward"; taskId: string }
   | { kind: "designer"; taskId: string };
 

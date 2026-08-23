@@ -235,16 +235,46 @@ export function isRoutingEvidenceRef(value: unknown): boolean {
     && (evidence.artifactId === undefined || (typeof evidence.artifactId === "string" && Boolean(evidence.artifactId) && new TextEncoder().encode(evidence.artifactId).byteLength <= 512));
 }
 
+function isRoutingOperatorDecision(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const decision = value as Record<string, unknown>;
+  const bytes = (text: string): number => new TextEncoder().encode(text).byteLength;
+  return Object.keys(decision).every((key) => key === "id" || key === "title" || key === "detail" || key === "blocking")
+    && typeof decision.id === "string" && Boolean(decision.id.trim()) && bytes(decision.id) <= 200
+    && typeof decision.title === "string" && Boolean(decision.title.trim()) && bytes(decision.title) <= 240
+    && typeof decision.detail === "string" && Boolean(decision.detail.trim()) && bytes(decision.detail) <= 2_000
+    && (decision.blocking === undefined || typeof decision.blocking === "boolean");
+}
+
 export function isRoutingAssessmentValue(value: unknown): value is RoutingAssessmentValue {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const assessment = value as Record<string, unknown>;
-  const allowedKeys = new Set(["protocol", "version", "assessmentId", "verdict", "score", "reason", "evidence"]);
+  const allowedKeys = new Set([
+    "protocol", "version", "assessmentId", "verdict", "score", "reason", "evidence",
+    "objective", "completion", "operatorDecisions", "workItems",
+  ]);
+  const operatorDecisions = Array.isArray(assessment.operatorDecisions)
+    ? assessment.operatorDecisions
+    : undefined;
+  const workItems = Array.isArray(assessment.workItems)
+    ? assessment.workItems as unknown[]
+    : undefined;
   return Object.keys(assessment).every((key) => allowedKeys.has(key))
     && assessment.protocol === "spaghedag.assessment"
     && assessment.version === 1
     && typeof assessment.assessmentId === "string" && /^assessment_[0-9a-f]{64}$/.test(assessment.assessmentId)
     && (assessment.verdict === "pass" || assessment.verdict === "fail" || assessment.verdict === "unknown")
     && (assessment.score === undefined || (typeof assessment.score === "number" && Number.isFinite(assessment.score) && assessment.score >= 0 && assessment.score <= 1))
+    && (assessment.objective === undefined || assessment.objective === "artifact" || assessment.objective === "informational")
+    && (assessment.completion === undefined || assessment.completion === "delivered" || assessment.completion === "advisory")
+    && (operatorDecisions === undefined
+      || (operatorDecisions.length <= 32
+        && operatorDecisions.every(isRoutingOperatorDecision)
+        && new Set(operatorDecisions.map((item) => (item as { id: string }).id)).size === operatorDecisions.length))
+    && (workItems === undefined
+      || (workItems.length <= 16
+        && workItems.every((item) => typeof item === "string" && Boolean(item.trim()) && new TextEncoder().encode(item).byteLength <= 2_000)
+        && new Set(workItems).size === workItems.length))
     && typeof assessment.reason === "string" && Boolean(assessment.reason.trim()) && new TextEncoder().encode(assessment.reason).byteLength <= 4_000
     && Array.isArray(assessment.evidence) && assessment.evidence.length <= 64
     && assessment.evidence.every(isRoutingEvidenceRef)
@@ -330,9 +360,12 @@ export function getRoutingPorts(node: GraphNode): RoutingPort[] {
     }
     case "list-update": {
       const itemType = configuredItemType(node.config.listUpdate?.itemType);
+      // `append-all` consumes a whole typed list on the item port so a queue
+      // can grow by an entire decomposition in one committed version.
+      const appendAll = node.config.listUpdate?.operation === "append-all";
       return [
         dataInput("list", "list", listType(itemType)),
-        dataInput("item", "item", itemType),
+        dataInput("item", appendAll ? "items" : "item", appendAll ? listType(itemType) : itemType),
         dataInput("condition", "when", "boolean", false),
         dataOutput("list", "updated list", listType(itemType)),
         dataOutput("changed", "changed", "boolean"),
@@ -507,6 +540,7 @@ export function getRoutingPorts(node: GraphNode): RoutingPort[] {
       dataOutput("synthesis", "synthesis", "synthesis"),
       dataOutput("text", "synthesized text", "text"),
       dataOutput("assessment", "assessment", "assessment"),
+      dataOutput("workItems", "decomposed work items", listType("text")),
       dataOutput("selectedModel", "selected judge", "model-candidate"),
     ];
     case "condition": return [controlInput(), controlOutput("true", "true"), controlOutput("false", "false")];
@@ -667,9 +701,9 @@ function collectionConfigIssue(node: GraphNode): string | undefined {
     case "list-update":
       return node.config.listUpdate
         && validConfiguredItemType(node.config.listUpdate.itemType)
-        && (["append", "prepend", "remove-first", "remove-all"] as const).includes(node.config.listUpdate.operation)
+        && (["append", "prepend", "append-all", "remove-first", "remove-all"] as const).includes(node.config.listUpdate.operation)
         && (node.config.listUpdate.match === undefined || (["deep-equal", "text-case-insensitive"] as const).includes(node.config.listUpdate.match))
-        ? undefined : "configure a typed append, prepend, remove-first, or remove-all operation";
+        ? undefined : "configure a typed append, prepend, append-all, remove-first, or remove-all operation";
     case "list-select":
       return node.config.listSelect
         && validConfiguredItemType(node.config.listSelect.itemType)

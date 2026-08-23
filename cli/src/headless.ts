@@ -83,6 +83,8 @@ export interface HeadlessOptions {
   jsonLegacy?: boolean;
   /** Explicit output selection. Legacy --json flags remain aliases. */
   output?: HeadlessOutputMode;
+  /** Opt-in human-mode stdout prefix: `[nodeId]` at each lane switch. Off is byte-identical. */
+  laneTags?: boolean;
   /** Client invocation wall deadline, in milliseconds. */
   timeoutMs?: number;
   /** Test/embedder override for bounded durable-stop cleanup after termination. */
@@ -503,6 +505,17 @@ function applyAcpOptions(
       };
     }),
   };
+}
+
+/**
+ * The single actionable line for the approval dead-end: how to resolve, and the
+ * exact attach command afterwards. stderr only — the stdout contract is untouched.
+ */
+function approvalResumeGuidance(runId: string, requestId?: string): string {
+  const approve = requestId
+    ? `/approve ${requestId} <option-id>`
+    : '/approve <request-id> <option-id>';
+  return `approve in the web UI or TUI (${approve}), then attach with: spaghedag --resume ${runId}\n`;
 }
 
 async function runHeadlessWithLifecycle(
@@ -1016,6 +1029,7 @@ async function runHeadlessWithLifecycle(
   let lastNodeError = '';
   let lastFinalOutput: string | undefined;
   let streamedText = 0;
+  let lastLaneTagNode: string | undefined;
   let printedWsError = false;
   let streamFailed = false;
   let handle: RunStreamHandle | undefined;
@@ -1100,10 +1114,11 @@ async function runHeadlessWithLifecycle(
     }
     approvalCheck = api.pendingApprovals(runId).then(
       (pending) => {
-        const authoritative = pending.some((item) => pendingRequestIds.has(item.requestId));
-        if (!authoritative || termination || sawRunEnd) return;
+        const request = pending.find((item) => pendingRequestIds.has(item.requestId));
+        if (!request || termination || sawRunEnd) return;
         approvalRequired = true;
         stderr.write(`task ${runId} requires operator approval; task remains pending\n`);
+        stderr.write(approvalResumeGuidance(runId, request.requestId));
         handle?.close();
       },
       (error: unknown) => {
@@ -1272,7 +1287,13 @@ async function runHeadlessWithLifecycle(
       case 'text':
         if (!belongsToTarget) break;
         streamedText += ev.delta.length;
-        if (human) stdout.write(ev.delta);
+        if (human) {
+          if (opts.laneTags === true && ev.nodeId !== lastLaneTagNode) {
+            lastLaneTagNode = ev.nodeId;
+            stdout.write(`[${ev.nodeId}] `);
+          }
+          stdout.write(ev.delta);
+        }
         break;
       case 'node-end': {
         if (!belongsToTarget) break;
@@ -1407,7 +1428,12 @@ async function runHeadlessWithLifecycle(
 
   if (targetQueueItemId === undefined && targetTurnId === undefined && final && (final.status === 'waiting_approval' || pendingRequestIds.size > 0)) {
     try {
-      if ((await api.pendingApprovals(runId)).length > 0) return CLI_EXIT_CODE.APPROVAL_REQUIRED;
+      const pending = await api.pendingApprovals(runId);
+      if (pending.length > 0) {
+        stderr.write(`task ${runId} requires operator approval; task remains pending\n`);
+        stderr.write(approvalResumeGuidance(runId, pending[0]?.requestId));
+        return CLI_EXIT_CODE.APPROVAL_REQUIRED;
+      }
     } catch (error) {
       stderr.write(`could not reconcile pending approval state: ${error instanceof Error ? error.message : String(error)}\n`);
       return CLI_EXIT_CODE.SERVER_TRANSPORT_FAILURE;

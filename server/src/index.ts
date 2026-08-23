@@ -85,6 +85,7 @@ import {
   getLiveTaskControlView,
   interruptTaskTurn,
   kickPromptQueue,
+  listPreferredContinuationSessions,
   recoverDeterministicRun,
   resumeUndispatchedFreshAutomationRun,
   shutdownActiveRuns,
@@ -257,6 +258,7 @@ import {
   dismissFlowProposal,
   flowEvolutionView,
   flowStewardAutomation,
+  registerBuiltinFlowRevisions,
   rollbackFlowRevision,
   saveGraphRevision,
 } from "./flowSteward.js";
@@ -596,6 +598,7 @@ async function main(): Promise<void> {
   // writes after another server has reconciled the same data directory.
   const automationProcessLock = new AutomationProcessLock(DATA_DIR);
   automationProcessLock.acquire();
+  registerBuiltinFlowRevisions();
   // The pidfile exists solely so operators can address the live process; it
   // is written only after this process holds the single-owner lock, so it can
   // never point at a contender that lost the race.
@@ -1557,7 +1560,7 @@ async function main(): Promise<void> {
 
   app.get("/api/acp/sessions", async (req) => {
     const { runId } = req.query as { runId?: string };
-    return listAgentSessions(runId);
+    return runId ? listPreferredContinuationSessions(runId) : listAgentSessions();
   });
 
   app.get("/api/approvals", async (req) => {
@@ -3643,7 +3646,15 @@ async function main(): Promise<void> {
 
   app.post("/api/runs/:id/nodes/:nodeId/session/close", async (req, reply) => {
     const { id, nodeId } = req.params as { id: string; nodeId: string };
-    if (!acpRuntime.dispose(`${id}:${nodeId}`)) {
+    const sessionKeys = new Set([
+      `${id}:${nodeId}`,
+      ...listAgentSessions(id)
+        .filter((session) => session.nodeId === nodeId)
+        .map((session) => session.key),
+    ]);
+    let disposed = false;
+    for (const key of sessionKeys) disposed = acpRuntime.dispose(key) || disposed;
+    if (!disposed) {
       return reply.code(404).send({ error: "live ACP session not found" });
     }
     return { ok: true };

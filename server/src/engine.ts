@@ -14,6 +14,7 @@ import type {
   NodeEndStatus,
   OperatorDecision,
   PermissionPolicy,
+  PromptQueueItemRecord,
   ProviderId,
   RunDeliverableEvidence,
   RunOutcome,
@@ -60,6 +61,7 @@ import {
   getAgentSession,
   getActiveTaskContext,
   getTaskContextRevision,
+  getActiveTaskGoal,
   getTaskGoal,
   getPromptQueueItem,
   getRun,
@@ -130,6 +132,8 @@ import {
 } from "./learning.js";
 import {
   agentSessionSupportsDurableResume,
+  continuationSeatKind,
+  preferContinuationSessions,
   type AgentSessionRecord,
   type AutomationFreshAdmissionInput,
 } from "./durableStore.js";
@@ -203,6 +207,22 @@ interface ActiveRun {
     controlSteps: number;
     loopStack: StructuredSchedulerLoopFrame[];
   };
+  /**
+   * Host-side goal-loop bookkeeping for execute lanes (§6c). Process-local by
+   * design: the durable evidence is the transcript's host text and the lane
+   * output's attempt trail. A run resumed in a fresh process therefore stamps
+   * its outcome from durable evidence alone, never from a stale flag.
+   */
+  goalLoop?: {
+    /** The lane that most recently ran its bounded goal loop. */
+    nodeId: string;
+    attempts: number;
+    budget: number;
+    exhausted: boolean;
+    trail: string[];
+  };
+  /** Last text work item a `list-select` handed to the flow, for referee context. */
+  currentWorkItem?: string;
   /** Pure structured-scheduler work buffers host events until the frontier,
    * work item, events, and checkpoint can commit in one SQLite transaction. */
   deferredEvents?: WsEvent[];
@@ -651,6 +671,101 @@ function resolveFreshReplayTarget(
   };
 }
 
+export interface FreshMissionSeat {
+  nodeId: string;
+  provider: ProviderId;
+  model: string;
+  effort?: string;
+  parentNodeId: string;
+}
+
+/**
+ * The write-capable seat a FRESH mission should run in when no session can be
+ * continued. Preference order: the execute lane that most recently ran real
+ * work in this task, then any fixed ACP model node in the frozen graph.
+ * Read-only deliberation lanes are never eligible — a seat that cannot write
+ * cannot carry out "make it so".
+ */
+export function freshMissionSeat(record: RunRecord): FreshMissionSeat | undefined {
+  const parentOf = (nodeId: string): string => record.graph.nodes
+    .filter((node) => nodeId.startsWith(`${node.id}/`))
+    .sort((left, right) => right.id.length - left.id.length)[0]?.id ?? nodeId;
+  for (let index = record.events.length - 1; index >= 0; index -= 1) {
+    const event = record.events[index];
+    if (event?.type !== "node-start") continue;
+    if (!event.provider || !event.model || event.provider === "kimi-api") continue;
+    if (continuationSeatKind(record.graph, event.nodeId) !== "execute") continue;
+    return {
+      nodeId: event.nodeId,
+      provider: event.provider,
+      model: event.model,
+      ...(event.effort ? { effort: event.effort } : {}),
+      parentNodeId: record.graph.nodes.some((node) => node.id === event.nodeId)
+        ? event.nodeId
+        : parentOf(event.nodeId),
+    };
+  }
+  for (const node of record.graph.nodes) {
+    if (node.type !== "model" || node.config.runtime !== "acp") continue;
+    const provider = node.config.provider;
+    const model = node.config.model;
+    if (!provider || !model || provider === "kimi-api") continue;
+    return {
+      nodeId: node.id,
+      provider,
+      model,
+      ...(node.config.effort ? { effort: node.config.effort } : {}),
+      parentNodeId: node.id,
+    };
+  }
+  return undefined;
+}
+
+/**
+ * A brand-new provider session on a write-capable seat over the SAME
+ * workspace. This is the difference between an operator message that dead-ends
+ * and one that starts another generation of the work.
+ */
+function resolveFreshMissionTarget(
+  record: RunRecord,
+  seat: FreshMissionSeat,
+  sessionKey: string,
+): AcpContinuationTarget {
+  const parent = record.graph.nodes.find((node) => node.id === seat.parentNodeId);
+  return {
+    nodeId: seat.nodeId,
+    parentNodeId: seat.parentNodeId,
+    sessionKey,
+    provider: seat.provider,
+    model: seat.model,
+    ...(seat.effort ? { effort: seat.effort } : {}),
+    // A fresh mission is a writing turn by construction; the node's own
+    // authority ceiling still governs, and `deny` is never inherited here
+    // because a denied seat could not have been chosen in the first place.
+    permissionPolicy: parent?.config.permissionPolicy === "deny"
+      ? "ask"
+      : parent?.config.permissionPolicy ?? "ask",
+    browserMode: parent?.config.browserMode ?? "off",
+    ...(parent?.config.timeoutSec ? { timeoutSec: parent.config.timeoutSec } : {}),
+    stage: "execute",
+    effortReason: seat.effort
+      ? "Reasoning level is retained from the lane this fresh mission continues the work of."
+      : "The provider's default reasoning level is used for this fresh mission.",
+    selectionReason: "No session could be resumed, so the work restarts on the most recent write-capable execution seat over the same workspace.",
+  };
+}
+
+/** Frame an operator message as the goal of a brand-new mission generation. */
+function freshMissionPrompt(record: RunRecord, prompt: string): string {
+  return [
+    "[SpagheDAG fresh mission] No prior provider session could be resumed, so this is a NEW session over the SAME workspace. Treat the operator message below as the mission goal.",
+    `[Original task]\n${boundedUtf8(record.prompt ?? "", 8 * 1024).text}`,
+    `[Workspace]\n${record.cwd ?? "unknown"}`,
+    "You are the implementation agent. Inspect what already exists in the workspace before changing anything, then finish the work. The mission is not complete until the artifacts exist; report exactly what you produced, with paths.",
+    `[Operator message]\n${prompt}`,
+  ].join("\n\n");
+}
+
 function replayPrompt(
   revision: TaskContextRevisionDetail,
   goalId: string | undefined,
@@ -669,6 +784,22 @@ function replayPrompt(
     "[Current operator prompt]",
     prompt,
   ].filter(Boolean).join("\n\n");
+}
+
+/**
+ * The host goal active RIGHT NOW, for a graph lane about to be dispatched.
+ *
+ * Chat continuations bind their goal at admission; a graph lane has no
+ * admission record of its own, so it binds the goal live at dispatch and
+ * freezes it into the prompt string it sends. Turns already admitted keep the
+ * text they were dispatched with — a goal set later never rewrites them.
+ */
+function activeHostGoalId(runId: string): string | undefined {
+  try {
+    return getActiveTaskGoal(runId)?.goalId;
+  } catch {
+    return undefined;
+  }
 }
 
 function goalBoundPrompt(goalId: string | undefined, prompt: string): string {
@@ -735,9 +866,19 @@ export function resolveAcpContinuationTarget(
   record: RunRecord,
   session: AgentSessionRecord,
   prompt: string,
+  options: { hostChosen?: boolean } = {},
 ): AcpContinuationTarget {
   if (session.runId !== record.id) throw new Error("ACP session does not belong to this run");
   const nodeId = session.nodeId;
+  // A seat the HOST picked (no client-named node) must never be a
+  // plan/propose/judge/verify lane: their policy is hard-forced to deny at
+  // spawn, so an operator's "make it so" sent there is guaranteed to produce
+  // advice instead of work. An explicit client-chosen node is still honoured —
+  // an operator may legitimately want to interrogate a judge — and stays
+  // subject to every resumability check below.
+  if (options.hostChosen === true && continuationSeatKind(record.graph, nodeId) === "read-only") {
+    throw new Error("continuation_target_read_only");
+  }
   const fixed = record.graph.nodes.find((candidate) => candidate.id === nodeId);
   const started = latestNodeStart(record, nodeId);
 
@@ -836,6 +977,40 @@ export function resolveAcpContinuationTarget(
       : "The resumed native session retains its provider-default reasoning level.",
     selectionReason: "The continued session retains the exact model selected for this adaptive execution lane.",
   };
+}
+
+/**
+ * Durable sessions in continuation-preference order: write-capable execute
+ * seats first, read-only deliberation lanes last. A client that names no node
+ * should take the head of this list and land on a worker.
+ */
+export function listPreferredContinuationSessions(runId: string): AgentSessionRecord[] {
+  const record = getRun(runId);
+  const sessions = listAgentSessions(runId);
+  return record ? preferContinuationSessions(record.graph, sessions) : sessions;
+}
+
+/**
+ * The seat a continuation should use when the CLIENT NAMES NO NODE. Prefers
+ * write-capable execute-stage sessions, skips anything that cannot resume, and
+ * never resolves onto a plan/propose/judge/verify lane. Returns undefined when
+ * nothing is resumable — the caller then belongs on the fresh-mission path.
+ */
+export function resolveDefaultContinuationTarget(
+  runId: string,
+  prompt: string,
+): AcpContinuationTarget | undefined {
+  const record = getRun(runId);
+  if (!record) return undefined;
+  for (const session of listPreferredContinuationSessions(runId)) {
+    if (!acpRuntime.hasLiveSession(session.key) && !agentSessionSupportsDurableResume(session)) continue;
+    try {
+      return resolveAcpContinuationTarget(record, session, prompt, { hostChosen: true });
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
 }
 
 // ---------- public API ----------
@@ -1063,6 +1238,65 @@ export function kickPromptQueue(taskId: string): void {
   });
 }
 
+/**
+ * Start a fresh execution over the same workspace for a queued message that no
+ * session can carry, and admit it through the ordinary durable boundary so the
+ * turn is a real generation with real events. If the frozen graph has no
+ * write-capable seat, the queue still blocks — but it blocks LOUDLY, with its
+ * queue-state event and the original reason, never in silence.
+ */
+async function startFreshMission(
+  taskId: string,
+  record: RunRecord,
+  item: PromptQueueItemRecord,
+  blockedReason: string,
+): Promise<void> {
+  const seat = freshMissionSeat(record);
+  if (!seat) {
+    setTaskQueueBlockedReason(taskId, blockedReason);
+    return;
+  }
+  const sessionKey = `${taskId}:${seat.nodeId}:mission:${item.queueItemId}`;
+  const admission = admitQueuedPrompt(taskId, item.queueItemId, {
+    nodeId: seat.nodeId,
+    provider: seat.provider,
+    model: seat.model,
+    ...(seat.effort ? { effort: seat.effort } : {}),
+    freshMission: true,
+    sessionKey,
+  });
+  if (!admission) {
+    setTaskQueueBlockedReason(taskId, blockedReason);
+    return;
+  }
+  const referenceIds = new Set(admission.item.referenceIds);
+  const invocationIds = new Set(admission.item.extensionInvocationIds);
+  const graphInvocationIds = new Set(Object.values(admission.item.graphExtensionInvocationIds).flat());
+  const references = listTaskReferences(taskId).filter((reference) => referenceIds.has(reference.id));
+  const allInvocations = admission.run.extensionInvocations ?? [];
+  try {
+    startAcpContinuation({
+      runId: taskId,
+      nodeId: admission.item.nodeId,
+      sessionKey: admission.item.sessionKey,
+      prompt: admission.item.prompt,
+      references,
+      extensionInvocations: allInvocations.filter((invocation) => invocationIds.has(invocation.invocationId)),
+      graphExtensionInvocations: allInvocations.filter((invocation) => graphInvocationIds.has(invocation.invocationId)),
+      graphExtensionInvocationIds: admission.item.graphExtensionInvocationIds,
+      extensionImplicit: admission.item.extensionImplicit,
+      admittedTurnId: admission.turn.turnId,
+      ...(admission.item.goalId ? { goalId: admission.item.goalId } : {}),
+      freshMission: true,
+    });
+  } catch (error) {
+    setTaskQueueBlockedReason(
+      taskId,
+      error instanceof Error && error.message ? `fresh_mission_failed:${error.message}` : blockedReason,
+    );
+  }
+}
+
 async function servicePromptQueue(taskId: string): Promise<void> {
   let control = getTaskControlView(taskId);
   if (!control || control.queue.mode !== "running" || control.activeTurn) return;
@@ -1076,12 +1310,17 @@ async function servicePromptQueue(taskId: string): Promise<void> {
     : undefined;
   const freshReplay = context?.dispatchMode === "fresh_replay";
   const session = getAgentSession(durableItem.sessionKey);
+  // A queued operator message must never dead-end. When no session can carry
+  // it, the host starts a FRESH EXECUTION over the same workspace with that
+  // message as the goal — a new generation on the same task, emitting the
+  // ordinary events. Blockage remains possible only when the frozen graph
+  // offers no write-capable seat at all, and then it is always announced.
   if (!session && !freshReplay) {
-    setTaskQueueBlockedReason(taskId, "session_unavailable");
+    await startFreshMission(taskId, record, durableItem, "session_unavailable");
     return;
   }
   if (session && !freshReplay && !acpRuntime.hasLiveSession(session.key) && !sessionCanResumeNatively(session)) {
-    setTaskQueueBlockedReason(taskId, "session_not_resumable");
+    await startFreshMission(taskId, record, durableItem, "session_not_resumable");
     return;
   }
   if (control.queue.reason === "session_unavailable" || control.queue.reason === "session_not_resumable") {
@@ -1099,7 +1338,7 @@ async function servicePromptQueue(taskId: string): Promise<void> {
       ? resolveFreshReplayTarget(record, durableItem.nodeId, durableItem.prompt, durableItem.sessionKey)
       : resolveAcpContinuationTarget(record, session!, durableItem.prompt);
   } catch {
-    setTaskQueueBlockedReason(taskId, "context_replay_unsupported");
+    await startFreshMission(taskId, record, durableItem, "context_replay_unsupported");
     return;
   }
   const admission = admitQueuedPrompt(taskId, durableItem.queueItemId, {
@@ -1240,6 +1479,12 @@ export function startAcpContinuation(opts: {
   sessionKey?: string;
   /** Internal queue admission receipt. Omitted for direct legacy continuation. */
   admittedTurnId?: string;
+  /**
+   * Start a NEW provider session on a write-capable seat over the same
+   * workspace, because no session could be continued. The operator's message
+   * becomes the mission goal.
+   */
+  freshMission?: boolean;
 }): RunRecord {
   let run = active.get(opts.runId);
   if (!run) {
@@ -1272,7 +1517,11 @@ export function startAcpContinuation(opts: {
       ? `${opts.runId}:${opts.nodeId}:${context.contextRevisionId}`
       : latestProfileSession?.key ?? `${opts.runId}:${opts.nodeId}`);
   const session = getAgentSession(sessionKey);
-  if (!session && !freshReplay) throw new Error("node has no durable ACP session to continue");
+  const missionSeat = opts.freshMission ? freshMissionSeat(run.record) : undefined;
+  if (opts.freshMission && (!missionSeat || missionSeat.nodeId !== opts.nodeId)) {
+    throw new Error("fresh mission target is not a write-capable execution seat");
+  }
+  if (!session && !freshReplay && !opts.freshMission) throw new Error("node has no durable ACP session to continue");
   const reusableContextSession = Boolean(
     freshReplay
     && session
@@ -1321,7 +1570,9 @@ export function startAcpContinuation(opts: {
       throw new Error("queued task turn is not safely dispatchable");
     }
   } else {
-    const targetPreview = directReplayRequired
+    const targetPreview = missionSeat
+      ? resolveFreshMissionTarget(run.record, missionSeat, sessionKey)
+      : directReplayRequired
       ? resolveFreshReplayTarget(run.record, opts.nodeId, opts.prompt, sessionKey)
       : resolveAcpContinuationTarget(run.record, session!, opts.prompt);
     const admitted = beginDirectTaskTurn(run.record, turnId, opts.prompt, {
@@ -1339,18 +1590,22 @@ export function startAcpContinuation(opts: {
   if (freshReplay && !replaySeed && !reusableContextSession) {
     throw new Error("context_session_lost_after_admission");
   }
-  const target = replaySeed
+  const target = missionSeat
+    ? resolveFreshMissionTarget(run.record, missionSeat, sessionKey)
+    : replaySeed
     ? resolveFreshReplayTarget(run.record, opts.nodeId, opts.prompt, sessionKey)
     : resolveAcpContinuationTarget(run.record, session!, opts.prompt);
   const boundGoalId = admittedRecord?.goalId ?? opts.goalId;
-  const effectivePrompt = replaySeed && context
+  const effectivePrompt = missionSeat
+    ? goalBoundPrompt(boundGoalId, freshMissionPrompt(run.record, opts.prompt))
+    : replaySeed && context
     ? replayPrompt(context, boundGoalId, opts.prompt, replaySeed)
     : goalBoundPrompt(boundGoalId, opts.prompt);
   // A fresh/recreated provider session has no prior attachment state. Replay
   // every immutable task-owned reference snapshot exactly once with the
   // controlled summary; a live native continuation receives only references
   // newly associated with this turn.
-  const dispatchReferences = replaySeed
+  const dispatchReferences = replaySeed || missionSeat
     ? [...new Map([
         ...referencesForRecord(run.record),
         ...(opts.references ?? []),
@@ -1630,6 +1885,21 @@ const MUTATING_TOOL_KINDS = new Set(["edit", "write", "delete", "move"]);
 // ends at a budget ceiling (max_tokens / max_turn_requests) mid-mission.
 const EXECUTE_LIMIT_CONTINUATIONS = 3;
 
+// Bounded same-session continuations for execute lanes whose turn ended "ok"
+// but produced no artifacts. This budget is deliberately SEPARATE from the
+// limit budget above: a lane that keeps hitting provider ceilings and a lane
+// that keeps declining to write are different failures and must not share a
+// counter. Posture-patchable through `maxGoalContinuations`.
+const EXECUTE_GOAL_CONTINUATIONS = 3;
+const EXECUTE_GOAL_CONTINUATIONS_MAX = 8;
+
+function executeGoalContinuationBudget(node: GraphNode): number {
+  const configured = node.config.maxGoalContinuations;
+  if (configured === undefined) return EXECUTE_GOAL_CONTINUATIONS;
+  if (!Number.isSafeInteger(configured) || configured < 0) return EXECUTE_GOAL_CONTINUATIONS;
+  return Math.min(configured, EXECUTE_GOAL_CONTINUATIONS_MAX);
+}
+
 function deliverableEvidenceFor(run: ActiveRun): RunDeliverableEvidence {
   let mutatingToolCalls = 0;
   let terminalCommands = 0;
@@ -1642,6 +1912,68 @@ function deliverableEvidenceFor(run: ActiveRun): RunDeliverableEvidence {
     if (kind === "execute") terminalCommands += 1;
   }
   return { mutatingToolCalls, terminalCommands, totalToolCalls };
+}
+
+/** Latest synthesis-judge assessment, which carries the accepted objective. */
+function latestSynthesisAssessment(run: ActiveRun): RoutingAssessmentValue | undefined {
+  for (let index = run.record.events.length - 1; index >= 0; index -= 1) {
+    const event = run.record.events[index];
+    if (event?.type === "synthesis-evaluated") return event.synthesis.assessment;
+  }
+  return undefined;
+}
+
+/** Latest rubric-examiner verdict, which is how the graph reports delivery. */
+function latestExaminerAssessment(run: ActiveRun): RoutingAssessmentValue | undefined {
+  for (let index = run.record.events.length - 1; index >= 0; index -= 1) {
+    const event = run.record.events[index];
+    if (event?.type === "examiner-evaluated") return event.assessment;
+  }
+  return undefined;
+}
+
+interface GoalContinuationDirective {
+  /** Why the host believes the mission is unfinished. */
+  reason: string;
+  /** Exactly what the host can prove about the workspace right now. */
+  facts: string;
+}
+
+/**
+ * Decide whether an execute lane that ended "ok" has actually finished its
+ * mission. The host never guesses: it continues only when its own evidence
+ * shows nothing was written AND either the accepted objective is
+ * artifact-shaped or the graph's execution examiner already returned a
+ * not-delivered verdict. A lane that provably mutated the workspace is never
+ * continued — quality is the examiner's job, not the host's.
+ */
+function goalContinuationDirective(run: ActiveRun, cwd: string | undefined): GoalContinuationDirective | undefined {
+  const evidence = deliverableEvidenceFor(run);
+  if (evidence.mutatingToolCalls > 0) return undefined;
+  const objective = latestSynthesisAssessment(run)?.objective;
+  const examiner = latestExaminerAssessment(run);
+  const examinerNotDelivered = Boolean(examiner
+    && (examiner.completion === "advisory" || examiner.verdict === "fail"));
+  if (objective !== "artifact" && !examinerNotDelivered) return undefined;
+  const reason = examinerNotDelivered && examiner?.reason
+    ? `The execution examiner did not accept delivery: ${boundedUtf8(examiner.reason, 2_000).text}`
+    : "The accepted objective asks for artifacts and none have been produced yet.";
+  const facts = [
+    `mutating tool calls observed in this run: ${evidence.mutatingToolCalls}`,
+    `terminal commands observed: ${evidence.terminalCommands}`,
+    `total tool calls observed: ${evidence.totalToolCalls}`,
+    `workspace root: ${cwd ?? run.record.cwd ?? "unknown"}`,
+  ].join("; ");
+  return { reason, facts };
+}
+
+function goalContinuationPrompt(directive: GoalContinuationDirective, attempt: number, budget: number): string {
+  return [
+    `[host goal check ${attempt}/${budget}] ${directive.reason}`,
+    `[workspace facts] ${directive.facts}`,
+    "The mission is not complete until the artifacts exist; continue and finish.",
+    "Create and modify the files the mission calls for in this workspace, then report exactly what you produced, with paths.",
+  ].join("\n\n");
 }
 
 /**
@@ -1675,6 +2007,13 @@ function terminalOutcomeFor(run: ActiveRun): { outcome: RunOutcome; evidence: Ru
     outcome = "needs_operator";
   } else if (deliveredExit && evidence.mutatingToolCalls > 0) {
     outcome = "delivered";
+  } else if (run.goalLoop?.exhausted) {
+    // The host said "the artifacts still do not exist; continue" as many times
+    // as its budget allowed and the lane still produced nothing. That is not a
+    // considered piece of advice — it is a mission the machine could not close,
+    // and the operator owns what happens next. The attempt trail rides along in
+    // the transcript and the lane output.
+    outcome = "needs_operator";
   } else if (assessment.objective === "artifact" && evidence.mutatingToolCalls === 0 && (evidence.terminalCommands ?? 0) === 0) {
     // Fail-closed override, scoped to what the host can actually prove: a run
     // with zero mutating calls AND zero terminal commands cannot have produced
@@ -2979,7 +3318,12 @@ function evaluateDataNode(
         throw new Error(`${node.label}: runtime list item type does not match its configured contract`);
       }
       const itemValue = readDataInput(run, node, "item", stack);
-      if (!routingValueMatchesType(itemValue, config.itemType)) {
+      const appendAll = config.operation === "append-all";
+      if (appendAll) {
+        if (!routingValueMatchesType(itemValue, { kind: "list", item: config.itemType })) {
+          throw new Error(`${node.label}: append-all requires a typed list of the configured item type`);
+        }
+      } else if (!routingValueMatchesType(itemValue, config.itemType)) {
         throw new Error(`${node.label}: item value does not match the configured list item type`);
       }
       const conditionInput = readOptionalDataInput(run, node, "condition", stack);
@@ -2989,7 +3333,14 @@ function evaluateDataNode(
       const enabled = conditionInput.connected ? conditionInput.value === true : true;
       const items = source.items.map((item) => ({ ...item }));
       let changed = false;
-      if (enabled && (config.operation === "append" || config.operation === "prepend")) {
+      if (enabled && appendAll) {
+        // The queue grows while it drains: every element of the supplied list
+        // is appended in order, in ONE committed list version.
+        for (const addition of (itemValue as RoutingListValue).items) {
+          items.push({ id: stableDataItemId(node.id, items, addition.value), value: addition.value });
+          changed = true;
+        }
+      } else if (enabled && (config.operation === "append" || config.operation === "prepend")) {
         const added: RoutingDataItem = {
           id: stableDataItemId(node.id, items, itemValue),
           value: itemValue,
@@ -3040,6 +3391,10 @@ function evaluateDataNode(
       if (!selected && (config.missing ?? "unknown") === "error") {
         throw new Error(`${node.label}: list index ${rawIndex} does not exist`);
       }
+      // Referees judge "responsiveness to the selected work item"; the host has
+      // to actually tell them which item that is. The last text item a
+      // list-select handed to the flow IS the current work item.
+      if (typeof selected?.value === "string") run.currentWorkItem = selected.value;
       values = selected
         ? { item: selected.value, itemId: selected.id, found: true }
         : { item: unknownRoutingValue("list_index_missing"), itemId: "", found: false };
@@ -5052,6 +5407,18 @@ async function runAdaptiveAgent(
   const started = Date.now();
   const activeFrame = run.structuredControl?.loopStack.at(-1);
   const loopStack = activeFrame ? structuredLoopStack(run) : undefined;
+  // Session-key discipline, made intentional (§6c).
+  //
+  // Synthetic lane ids omit the iteration, so every retry of a loop body used
+  // to land on the SAME provider session by accident: attempt 2 inherited
+  // attempt 1's conversation, including whatever reasoning made it stall. The
+  // key now carries the activation's iteration id, so a FRESH RETRY ATTEMPT
+  // GETS A FRESH KEY. Within one attempt — limit continuations and goal
+  // continuations below — the key is reused ON PURPOSE: continuing a mission
+  // means talking with the same loop, not restarting it.
+  const sessionKey = activeFrame
+    ? `${run.record.id}:${nodeId}:iteration:${activeFrame.iterationId}`
+    : `${run.record.id}:${nodeId}`;
   emit(run, {
     type: "node-start",
     nodeId,
@@ -5063,6 +5430,10 @@ async function runAdaptiveAgent(
   });
   const timeoutSec = parent.config.timeoutSec ?? loadConfig().defaults.timeoutSec;
   const ns = makeNodeSignal(run.controller.signal, timeoutSec);
+  // Graph lanes carry the host goal too. Model-map lanes, adaptive stages, and
+  // execute lanes all funnel through here, so binding once at dispatch gives
+  // every lane the same preamble chat continuations already receive.
+  const dispatchPrompt = goalBoundPrompt(activeHostGoalId(run.record.id), prompt);
   const references = referencesForRecord(run.record);
   const textReferences = buildTextReferenceContext(references);
   let result: RunResult;
@@ -5079,7 +5450,7 @@ async function runAdaptiveAgent(
         extensionDelivery = prepareExtensionDispatch({
           catalog: run.record.extensions,
           invocations: extensionInvocations,
-          taskPrompt: prompt,
+          taskPrompt: dispatchPrompt,
           nodeId,
           provider,
           model,
@@ -5091,7 +5462,7 @@ async function runAdaptiveAgent(
       }
       const instructionDispatch = prepareInstructionDispatch({
         resolution: run.record.instructions ?? emptyInstructionResolution(run.record.startedAt),
-        taskPrompt: extensionDelivery?.prompt ?? prompt,
+        taskPrompt: extensionDelivery?.prompt ?? dispatchPrompt,
         nodeId,
         provider,
         model,
@@ -5112,7 +5483,7 @@ async function runAdaptiveAgent(
           extensionHandedOff = true;
         }
         return acpRuntime.runTurn({
-          key: `${run.record.id}:${nodeId}`,
+          key: sessionKey,
           runId: run.record.id,
           turnId: exactProviderTurnId(run),
           nodeId,
@@ -5196,7 +5567,7 @@ async function runAdaptiveAgent(
     let next: RunResult;
     try {
       next = await runScheduled(provider, cs.signal, async () => acpRuntime.runTurn({
-        key: `${run.record.id}:${nodeId}`,
+        key: sessionKey,
         runId: run.record.id,
         turnId: exactProviderTurnId(run),
         nodeId,
@@ -5225,6 +5596,89 @@ async function runAdaptiveAgent(
       next = { ...next, status: "error", error: `timeout after ${timeoutSec}s`, outcomeCause: "timeout" };
     }
     result = { ...next, text: `${result.text}\n${next.text}`.trim() };
+  }
+  // The goal loop (§6c). A turn ending "ok" means the model finished TALKING,
+  // not that the mission finished. When the host's own evidence shows the
+  // workspace was never touched and the objective wanted artifacts, continue
+  // the SAME session — same key, native resume, exactly like the limit path
+  // above — with the examiner's reason and the workspace facts as corrective
+  // feedback. Read-only stages are never continued: they have nothing to
+  // deliver, and their policy is forced deny at spawn.
+  let goalContinuations = 0;
+  const goalBudget = stage === "execute" ? executeGoalContinuationBudget(parent) : 0;
+  const goalTrail: string[] = [];
+  while (
+    stage === "execute"
+    && provider !== "kimi-api"
+    && result.status === "ok"
+    && goalContinuations < goalBudget
+    && !run.controller.signal.aborted
+  ) {
+    const directive = goalContinuationDirective(run, cwd);
+    if (!directive) break;
+    goalContinuations += 1;
+    goalTrail.push(`attempt ${goalContinuations}/${goalBudget}: ${directive.reason} (${directive.facts})`);
+    run.record.totalUsage.inputTokens += result.usage.inputTokens;
+    run.record.totalUsage.outputTokens += result.usage.outputTokens;
+    observeTurnUsage(run, result);
+    emit(run, {
+      type: "text",
+      nodeId,
+      delta: `\n[host] The mission is not complete: ${directive.reason} Continuing the same lane session (${goalContinuations}/${goalBudget}).\n`,
+    });
+    const gs = makeNodeSignal(run.controller.signal, timeoutSec);
+    let next: RunResult;
+    try {
+      next = await runScheduled(provider, gs.signal, async () => acpRuntime.runTurn({
+        key: sessionKey,
+        runId: run.record.id,
+        turnId: exactProviderTurnId(run),
+        nodeId,
+        backend: provider as AcpBackendId,
+        prompt: goalContinuationPrompt(directive, goalContinuations, goalBudget),
+        model,
+        effort: selected.effort,
+        permissionPolicy: permissionPolicyOverride ?? parent.config.permissionPolicy ?? "ask",
+        browserMode: browserNeeded ? parent.config.browserMode ?? "headless" : "off",
+        mcp: mcpDispatch,
+        cwd,
+        signal: gs.signal,
+        emit: (event) => emit(run, event),
+      }));
+    } catch (error) {
+      next = {
+        status: "error",
+        text: "",
+        usage: { inputTokens: 0, outputTokens: 0 },
+        error: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      gs.cleanup();
+    }
+    if (gs.timedOut() && next.status !== "ok") {
+      next = { ...next, status: "error", error: `timeout after ${timeoutSec}s`, outcomeCause: "timeout" };
+    }
+    result = { ...next, text: `${result.text}\n${next.text}`.trim() };
+  }
+  if (goalContinuations > 0) {
+    const stillUndelivered = result.status === "ok"
+      && Boolean(goalContinuationDirective(run, cwd));
+    const exhausted = stillUndelivered && goalContinuations >= goalBudget;
+    if (exhausted) {
+      // The trail is host evidence, not prose: it travels in the transcript and
+      // in the lane output so the examiner, the operator, and a later reader of
+      // the ledger all see the same three refusals.
+      const trail = `\n[host] Goal loop exhausted after ${goalContinuations}/${goalBudget} continuations with no artifact evidence.\nAttempt trail:\n${goalTrail.map((entry) => `- ${entry}`).join("\n")}\n`;
+      emit(run, { type: "text", nodeId, delta: trail });
+      result = { ...result, text: `${result.text}\n${trail}`.trim() };
+    }
+    run.goalLoop = {
+      nodeId,
+      attempts: goalContinuations,
+      budget: goalBudget,
+      exhausted,
+      trail: [...goalTrail],
+    };
   }
   run.record.totalUsage.inputTokens += result.usage.inputTokens;
   run.record.totalUsage.outputTokens += result.usage.outputTokens;
@@ -6292,11 +6746,30 @@ function visibleModelInputs(run: ActiveRun, node: GraphNode, inherited: string[]
   return context.connected ? [boundedExaminerSubject(context.value)] : inherited;
 }
 
+/**
+ * What the referee is judging, not just what it was handed. Both judges used
+ * to grade "responsiveness to the selected work item" without ever being told
+ * the task or the work item — this supplies both, bounded, in one shape.
+ */
+function refereeContextSections(run: ActiveRun): string[] {
+  const sections: string[] = [];
+  const task = boundedUtf8(run.record.prompt ?? "", 8 * 1024);
+  if (task.text.trim()) {
+    sections.push("", "## Original task", task.truncated ? `${task.text}\n[task truncated]` : task.text);
+  }
+  const item = boundedUtf8(run.currentWorkItem ?? "", 8 * 1024);
+  if (item.text.trim()) {
+    sections.push("", "## Selected work item", item.truncated ? `${item.text}\n[work item truncated]` : item.text);
+  }
+  return sections;
+}
+
 function examinerPrompt(options: {
   rubric: string;
   passThreshold: number;
   subject: unknown;
   evidence: RoutingEvidenceRef[];
+  context?: string[];
 }): string {
   return [
     "You are a bounded rubric examiner inside a typed orchestration program.",
@@ -6306,6 +6779,7 @@ function examinerPrompt(options: {
     '<assessment>{"verdict":"pass|fail|unknown","score":0.0,"reason":"concise reason","evidenceIds":["supplied-id"],"objective":"artifact|informational","completion":"delivered|advisory"}</assessment>',
     "For unknown, score may be omitted. Evidence IDs must be selected only from the supplied list.",
     'When the rubric concerns delivery, also report "objective" and "completion": completion is "delivered" only when the subject shows concrete evidence the requested artifacts were actually produced; plans, advice, or intentions are "advisory". Omit both fields when the rubric does not concern delivery.',
+    ...(options.context ?? []),
     "",
     "## Rubric",
     options.rubric,
@@ -6385,7 +6859,7 @@ async function prepareRubricExaminer(run: ActiveRun, node: GraphNode): Promise<P
       provider: node.config.provider,
       model: node.config.model,
       ...(node.config.effort ? { effort: node.config.effort } : {}),
-      prompt: examinerPrompt({ rubric: config.rubric, passThreshold: config.passThreshold, subject, evidence }),
+      prompt: examinerPrompt({ rubric: config.rubric, passThreshold: config.passThreshold, subject, evidence, context: refereeContextSections(run) }),
       selectionReasons: ["Provider, model, and reasoning level are fixed visibly on this examiner node."],
       alternatives: [],
       costBasis: modelFit?.costBasis ?? "unavailable",
@@ -6487,7 +6961,7 @@ async function prepareRubricExaminer(run: ActiveRun, node: GraphNode): Promise<P
     provider: selected.profile.provider,
     model: selected.profile.id,
     ...(selected.effort ? { effort: selected.effort } : {}),
-    prompt: examinerPrompt({ rubric: config.rubric, passThreshold: config.passThreshold, subject, evidence }),
+    prompt: examinerPrompt({ rubric: config.rubric, passThreshold: config.passThreshold, subject, evidence, context: refereeContextSections(run) }),
     selectionScore: selected.score,
     selectionReasons: [
       ...selected.reasons,
@@ -6524,6 +6998,7 @@ function synthesisPrompt(options: {
   rubric: string;
   passThreshold: number;
   results: RoutingModelResultValue[];
+  context?: string[];
 }): string {
   return [
     "You are a bounded synthesis judge inside a typed model-orchestration program.",
@@ -6531,9 +7006,11 @@ function synthesisPrompt(options: {
     options.instruction,
     `A score greater than or equal to ${options.passThreshold} is pass; a lower score is fail. Use unknown when the supplied results cannot support a synthesis.`,
     "Return exactly one envelope and no other text:",
-    '<synthesis>{"text":"a new integrated result","verdict":"pass|fail|unknown","score":0.0,"reason":"concise judgment","objective":"artifact|informational","completion":"delivered|advisory","operatorDecisions":[{"id":"stable-slug","title":"short imperative title","detail":"what the operator must decide","blocking":true}],"sourceResultIds":["modelresult_..."],"contributions":[{"resultId":"modelresult_...","summary":"what this source contributed"}]}</synthesis>',
+    '<synthesis>{"text":"a new integrated result","verdict":"pass|fail|unknown","score":0.0,"reason":"concise judgment","objective":"artifact|informational","completion":"delivered|advisory","operatorDecisions":[{"id":"stable-slug","title":"short imperative title","detail":"what the operator must decide","blocking":true}],"workItems":["a concrete next work item"],"sourceResultIds":["modelresult_..."],"contributions":[{"resultId":"modelresult_...","summary":"what this source contributed"}]}</synthesis>',
+    'Optional "workItems": when this task decomposes into separate pieces of work the flow should perform itself, list them as concrete, independently actionable items (at most 16, each at most 2,000 characters). They are appended to the visible work queue and worked in order. Omit the field entirely when the task is already one item; never restate the current item.',
     "Every sourceResultId and contribution resultId must come from the supplied list. Include one contribution for every selected source. For unknown, score may be omitted.",
     "objective, completion, and operatorDecisions are required fields; use an empty operatorDecisions array when the output defers nothing.",
+    ...(options.context ?? []),
     "",
     "## Rubric",
     options.rubric,
@@ -6600,6 +7077,7 @@ async function prepareSynthesisJudge(run: ActiveRun, node: GraphNode): Promise<P
     rubric: effectiveSynthesisRubric(config.rubric),
     passThreshold: config.passThreshold,
     results,
+    context: refereeContextSections(run),
   });
   return { examiner, results };
 }
@@ -6625,7 +7103,7 @@ export function parseSynthesisJudgeResponse(options: {
   const record = parsed as Record<string, unknown>;
   if (Object.keys(record).some((key) => ![
     "text", "verdict", "score", "reason", "sourceResultIds", "contributions",
-    "objective", "completion", "operatorDecisions",
+    "objective", "completion", "operatorDecisions", "workItems",
   ].includes(key))) {
     return { ok: false, reason: "The synthesis envelope contains unsupported fields." };
   }
@@ -6634,6 +7112,25 @@ export function parseSynthesisJudgeResponse(options: {
   }
   if (record.completion !== undefined && record.completion !== "delivered" && record.completion !== "advisory") {
     return { ok: false, reason: "The synthesis completion must be delivered or advisory." };
+  }
+  let workItems: string[] | undefined;
+  if (record.workItems !== undefined) {
+    // Fail-closed: a decomposition the host cannot fully validate never grows
+    // the queue. Partial acceptance would silently drop work.
+    if (!Array.isArray(record.workItems) || record.workItems.length > 16) {
+      return { ok: false, reason: "The synthesis workItems must be an array of at most 16 items." };
+    }
+    const items: string[] = [];
+    for (const raw of record.workItems) {
+      if (typeof raw !== "string" || !raw.trim() || Buffer.byteLength(raw) > 2_000) {
+        return { ok: false, reason: "Each synthesis work item must be a non-empty string of at most 2,000 bytes." };
+      }
+      items.push(raw.trim());
+    }
+    if (new Set(items).size !== items.length) {
+      return { ok: false, reason: "The synthesis workItems contain duplicate entries." };
+    }
+    if (items.length > 0) workItems = items;
   }
   let operatorDecisions: OperatorDecision[] | undefined;
   if (record.operatorDecisions !== undefined) {
@@ -6734,6 +7231,7 @@ export function parseSynthesisJudgeResponse(options: {
     ...(record.objective !== undefined ? { objective: record.objective } : {}),
     ...(record.completion !== undefined ? { completion: record.completion } : {}),
     ...(operatorDecisions !== undefined && operatorDecisions.length > 0 ? { operatorDecisions } : {}),
+    ...(workItems ? { workItems } : {}),
   };
   return {
     ok: true,
@@ -7120,8 +7618,22 @@ async function executeModelLike(
         ...(effort ? { effort } : {}),
         ...(examiner.modelFit ? { fitSnapshotId: examiner.modelFit.snapshotId } : {}),
       };
+      const decomposed = examinerAssessment.workItems ?? [];
+      const workItems: RoutingListValue = {
+        protocol: "spaghedag.typed-list",
+        version: 1,
+        valueId: stableDataValueId("list", node.id, {
+          assessmentId: examinerAssessment.assessmentId,
+          items: decomposed,
+        }),
+        itemType: "text",
+        items: decomposed.reduce<RoutingDataItem[]>((accumulated, value) => {
+          accumulated.push({ id: stableDataItemId(node.id, accumulated, value), value });
+          return accumulated;
+        }, []),
+      };
       const values = synthesisValue
-        ? { synthesis: synthesisValue, text: synthesisValue.text, assessment: examinerAssessment, selectedModel }
+        ? { synthesis: synthesisValue, text: synthesisValue.text, assessment: examinerAssessment, workItems, selectedModel }
         : { assessment: examinerAssessment, verdict: examinerAssessment.verdict, selectedModel };
       cacheControlValues(run, node.id, values);
       if (synthesisValue) {

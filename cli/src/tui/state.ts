@@ -1,5 +1,6 @@
 import type {
   AgentSessionInfo,
+  Graph,
   ProjectRecord,
   RunInfo,
   TaskEventEnvelope,
@@ -51,6 +52,36 @@ export function newestUsableSession(
   return sessions
     .filter((item) => item.status === 'idle' || item.status === 'closed')
     .sort((left, right) => right.updatedAt - left.updatedAt || right.createdAt - left.createdAt)[0];
+}
+
+/** Node ids that mark a write-capable execute-stage lane (never a read-only judge). */
+const EXECUTE_STAGE_NODE_PATTERN = /execute|exec-work/i;
+
+/**
+ * Client-side continuation default. Read-only deliberation lanes (plan/judge/verify)
+ * are usually the NEWEST sessions on graph flows, so recency alone dead-ends
+ * follow-ups on lanes that cannot act. Prefer the newest usable execute-stage
+ * session, falling back to plain recency. An explicit user-chosen node is
+ * resolved before this helper is ever consulted.
+ */
+export function preferredContinuationSession(
+  sessions: AgentSessionInfo[],
+): AgentSessionInfo | undefined {
+  const usable = sessions.filter((item) => item.status === 'idle' || item.status === 'closed');
+  const byRecency = (left: AgentSessionInfo, right: AgentSessionInfo): number =>
+    right.updatedAt - left.updatedAt || right.createdAt - left.createdAt;
+  const execute = usable.filter((item) => EXECUTE_STAGE_NODE_PATTERN.test(item.nodeId)).sort(byRecency)[0];
+  return execute ?? [...usable].sort(byRecency)[0];
+}
+
+/**
+ * The same default flow the web console seeds (web App.tsx): adaptive-whiffletree
+ * first, then adaptive-long-horizon, then the first advertised builtin template.
+ */
+export function defaultFlowTemplate(templates: Graph[]): Graph | undefined {
+  return templates.find((item) => item.id === 'adaptive-whiffletree')
+    ?? templates.find((item) => item.id === 'adaptive-long-horizon')
+    ?? templates[0];
 }
 
 interface CachedEvent {

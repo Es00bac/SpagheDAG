@@ -14,6 +14,7 @@ export const POSTURE_PATCH_KEYS: ReadonlySet<string> = new Set([
   "maxParallel",
   "maxWaves",
   "independentReview",
+  "maxGoalContinuations",
   "timeoutSec",
   "rubricExaminer.passThreshold",
   "synthesisJudge.passThreshold",

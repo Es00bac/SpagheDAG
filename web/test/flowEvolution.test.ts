@@ -115,11 +115,23 @@ test("revision timeline exposes provenance, evidence, subsequent outcomes, and r
       graph,
       createdAt: Date.UTC(2026, 7, 1),
     },
+    {
+      revisionId: "flowrev_builtin",
+      graphId: graph.id,
+      scope: "global",
+      authoredBy: { kind: "deploy" },
+      reason: "builtin updated in release",
+      patchSummary: "release boundary",
+      graphSha256: "c".repeat(64),
+      graph,
+      createdAt: Date.UTC(2026, 6, 1),
+    },
   ];
   const markup = renderToStaticMarkup(React.createElement(FlowRevisionTimeline, { revisions, onRollback: () => undefined }));
   assert.match(markup, /Flow Steward · task 12345678/);
   assert.match(markup, /4 subsequent runs · 50% → 75% delivered/);
   assert.match(markup, /evidence eeeeeeeeeeee…/);
+  assert.match(markup, /Built-in release/);
   assert.match(markup, /Roll back to this revision/);
 });
 

@@ -5,6 +5,7 @@ import type { FlowEvolutionPolicy, FlowEvolutionView, Graph, ProjectRecord } fro
 function authorLabel(view: FlowEvolutionView["revisions"][number]): string {
   const author = view.authoredBy;
   if (author.kind === "operator") return "Operator";
+  if (author.kind === "deploy") return "Built-in release";
   return `${author.kind === "steward" ? "Flow Steward" : "Flow Designer"} · task ${author.taskId.slice(0, 8)}`;
 }
 

@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   newestUsableSession,
+  preferredContinuationSession,
+  defaultFlowTemplate,
   appendBoundedLiveText,
   selectedTaskFromRun,
   TaskEventLru,
   taskStatusIsActive,
 } from './tui/state.js';
-import type { AgentSessionInfo, ProjectRecord, TaskEventEnvelope } from './types.js';
+import type { AgentSessionInfo, Graph, ProjectRecord, TaskEventEnvelope } from './types.js';
 
 const project: ProjectRecord = {
   id: 'project-one',
@@ -76,6 +78,58 @@ test('newest usable session ignores busy and failed sessions', () => {
     session('closed', 20),
   ])?.nodeId, 'closed-20');
   assert.equal(newestUsableSession([session('running', 1), session('error', 2)]), undefined);
+});
+
+test('continuation default prefers the newest execute-stage lane over a newer read-only lane', () => {
+  const lane = (nodeId: string, status: AgentSessionInfo['status'], updatedAt: number): AgentSessionInfo => ({
+    key: `${nodeId}-${updatedAt}`,
+    runId: 'task-one',
+    nodeId,
+    backend: 'acp',
+    agentSessionId: `${nodeId}-${updatedAt}`,
+    cwd: '/work/one',
+    status,
+    protocolVersion: 1,
+    createdAt: updatedAt - 1,
+    updatedAt,
+  });
+  // The newest session is a read-only judge; the execute lane must win.
+  assert.equal(preferredContinuationSession([
+    lane('whiff-exec-work', 'idle', 10),
+    lane('whiff-judge', 'idle', 40),
+  ])?.nodeId, 'whiff-exec-work');
+  // Between two execute-stage sessions the newest usable one wins.
+  assert.equal(preferredContinuationSession([
+    lane('execute-a', 'idle', 10),
+    lane('exec-work-b', 'closed', 20),
+    lane('judge', 'idle', 30),
+  ])?.nodeId, 'exec-work-b');
+  // No execute-stage lane: plain newest-usable recency fallback.
+  assert.equal(preferredContinuationSession([
+    lane('plan', 'idle', 10),
+    lane('judge', 'closed', 30),
+  ])?.nodeId, 'judge');
+  // Busy or failed execute lanes are not usable; recency fallback applies.
+  assert.equal(preferredContinuationSession([
+    lane('execute-a', 'running', 50),
+    lane('judge', 'idle', 10),
+  ])?.nodeId, 'judge');
+  assert.equal(preferredContinuationSession([
+    lane('execute-a', 'error', 50),
+    lane('execute-b', 'running', 60),
+  ]), undefined);
+});
+
+test('default flow template matches the web console seeding order', () => {
+  const template = (id: string): Graph => ({ id, name: `flow ${id}`, builtin: true, nodes: [], edges: [] });
+  assert.equal(defaultFlowTemplate([
+    template('direct-quick'), template('adaptive-long-horizon'), template('adaptive-whiffletree'),
+  ])?.id, 'adaptive-whiffletree');
+  assert.equal(defaultFlowTemplate([
+    template('direct-quick'), template('adaptive-long-horizon'),
+  ])?.id, 'adaptive-long-horizon');
+  assert.equal(defaultFlowTemplate([template('direct-quick')])?.id, 'direct-quick');
+  assert.equal(defaultFlowTemplate([]), undefined);
 });
 
 function envelope(seq: number, payload = 'x'): TaskEventEnvelope {

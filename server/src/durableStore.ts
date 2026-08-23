@@ -685,6 +685,15 @@ export interface TaskTurnTarget {
   effort?: string;
   /** True only when this dispatch will create/recreate a context-scoped ACP session. */
   contextReplayRequired?: boolean;
+  /**
+   * True when admission is starting a FRESH execution over the same workspace
+   * because no session could be continued. The queue row is retargeted onto
+   * this write-capable seat and its new session key, durably, so the admitted
+   * turn still names exactly the lane that will run.
+   */
+  freshMission?: boolean;
+  /** Exact durable session key for a fresh-mission dispatch. */
+  sessionKey?: string;
 }
 
 export interface TaskTurnReplaySeed {
@@ -1105,6 +1114,61 @@ export interface AgentSessionRecord {
 }
 
 /** Provider-advertised durable reload capability used by control/admission. */
+/**
+ * Deliberation stages whose lane policy is hard-forced to `deny` at spawn.
+ * A continuation can never be usefully targeted at one: the seat cannot write,
+ * so "make it so" sent there is guaranteed to produce advice, not work.
+ */
+const READ_ONLY_CONTINUATION_STAGES = new Set(["plan", "propose", "judge", "verify"]);
+
+export type ContinuationSeatKind = "execute" | "read-only" | "unknown";
+
+/**
+ * Classify a durable session's seat from the frozen graph. Fixed agent nodes
+ * declare themselves; synthetic adaptive/model-map lane ids carry their stage
+ * in the id (`exec-work/execute-1`), which is the only place that truth lives.
+ */
+export function continuationSeatKind(
+  graph: { nodes: Array<{ id: string; type: string }> },
+  nodeId: string,
+): ContinuationSeatKind {
+  const fixed = graph.nodes.find((node) => node.id === nodeId);
+  if (fixed) {
+    if (fixed.type === "model") return "execute";
+    if (fixed.type === "review") return "read-only";
+    return "unknown";
+  }
+  const parent = graph.nodes
+    .filter((node) => nodeId.startsWith(`${node.id}/`))
+    .sort((left, right) => right.id.length - left.id.length)[0];
+  if (!parent) return "unknown";
+  const suffix = nodeId.slice(parent.id.length + 1);
+  const stage = /^(plan|propose|judge|execute|verify)-\d+(?:-\d+)?$/.exec(suffix)?.[1];
+  if (!stage) return "unknown";
+  return READ_ONLY_CONTINUATION_STAGES.has(stage) ? "read-only" : "execute";
+}
+
+/**
+ * Order sessions the way a continuation with no client-chosen node should
+ * prefer them: write-capable execute seats first, then unclassifiable seats,
+ * and read-only deliberation lanes last — never silently, always still listed
+ * so an explicit operator choice remains possible. Recency breaks ties, which
+ * is the previous behaviour for any single tier.
+ */
+export function preferContinuationSessions(
+  graph: { nodes: Array<{ id: string; type: string }> },
+  sessions: AgentSessionRecord[],
+): AgentSessionRecord[] {
+  const rank = (session: AgentSessionRecord): number => {
+    const kind = continuationSeatKind(graph, session.nodeId);
+    return kind === "execute" ? 0 : kind === "unknown" ? 1 : 2;
+  };
+  return [...sessions].sort((left, right) =>
+    rank(left) - rank(right)
+    || right.updatedAt - left.updatedAt
+    || right.key.localeCompare(left.key));
+}
+
 export function agentSessionSupportsDurableResume(session: AgentSessionRecord): boolean {
   const capabilities = session.capabilities as {
     sessionCapabilities?: { resume?: unknown };
@@ -2037,7 +2101,7 @@ export class DurableStore {
         graph_id TEXT NOT NULL,
         scope TEXT NOT NULL CHECK (scope IN ('global','project')),
         project_id TEXT,
-        authored_kind TEXT NOT NULL CHECK (authored_kind IN ('operator','steward','designer')),
+        authored_kind TEXT NOT NULL CHECK (authored_kind IN ('operator','deploy','steward','designer')),
         task_id TEXT,
         graph_sha256 TEXT NOT NULL,
         record_json TEXT NOT NULL,
@@ -2106,6 +2170,7 @@ export class DurableStore {
       CREATE INDEX IF NOT EXISTS observations_comparison
         ON model_observations(comparison_id);
     `);
+    this.migrateFlowRevisionDeployAuthorConstraint();
     this.migrateCheckpointRestorableConstraint();
     this.migrateRunEventEnvelopeMetadata();
     this.migrateTaskTurnQueueItemConstraint();
@@ -2132,6 +2197,45 @@ export class DurableStore {
       CREATE INDEX IF NOT EXISTS observations_detailed_context
         ON model_observations(project_key, task_kind, task_category, project_area, stage, effort, created_at DESC);
     `);
+  }
+
+  /** Admit code deployments as revision authors while preserving prior history. */
+  private migrateFlowRevisionDeployAuthorConstraint(): void {
+    const row = this.db.prepare(`
+      SELECT sql FROM sqlite_master
+      WHERE type = 'table' AND name = 'flow_revisions'
+    `).get() as { sql: string } | undefined;
+    if (!row?.sql || row.sql.includes("'deploy'")) return;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.exec(`
+        DROP INDEX IF EXISTS flow_revisions_graph_created;
+        DROP INDEX IF EXISTS flow_revisions_project_created;
+        CREATE TABLE flow_revisions_deploy_author_v1 (
+          revision_id TEXT PRIMARY KEY,
+          graph_id TEXT NOT NULL,
+          scope TEXT NOT NULL CHECK (scope IN ('global','project')),
+          project_id TEXT,
+          authored_kind TEXT NOT NULL CHECK (authored_kind IN ('operator','deploy','steward','designer')),
+          task_id TEXT,
+          graph_sha256 TEXT NOT NULL,
+          record_json TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        INSERT INTO flow_revisions_deploy_author_v1
+        SELECT * FROM flow_revisions;
+        DROP TABLE flow_revisions;
+        ALTER TABLE flow_revisions_deploy_author_v1 RENAME TO flow_revisions;
+        CREATE INDEX flow_revisions_graph_created
+          ON flow_revisions(graph_id, created_at DESC);
+        CREATE INDEX flow_revisions_project_created
+          ON flow_revisions(project_id, created_at DESC);
+      `);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   subscribeTaskEvents(taskId: string, listener: (event: TaskEventEnvelope) => void): () => void {
@@ -8924,8 +9028,12 @@ export class DurableStore {
     const targetSession = activeSessionKey
       ? this.getAgentSession(activeSessionKey)
       : queuedItems[0] ? this.getAgentSession(queuedItems[0].sessionKey) : undefined;
+    // With no client-chosen node the host picks the seat itself, and it never
+    // picks a read-only deliberation lane: that is exactly how an operator's
+    // "make it so" reached a judge and produced nothing (§6c).
     const resumeSession = targetSession
-      ?? this.listAgentSessions(taskId).find(agentSessionSupportsDurableResume);
+      ?? preferContinuationSessions(run.graph, this.listAgentSessions(taskId))
+        .find(agentSessionSupportsDurableResume);
     const replayCapable = this.hasFreshReplayTarget(run);
     let hookBlock = activeTurn?.hookActivationId
       ? this.getTaskHookActivation(taskId, activeTurn.hookActivationId)?.activation
@@ -9001,7 +9109,11 @@ export class DurableStore {
       if (!run) throw new Error("run not found");
       const control = this.ensureTaskControlInTransaction(taskId, at);
       const normalized = reason?.trim() || null;
-      if (control.blocked_reason !== normalized) {
+      // A blocked admission always announces itself, even when the reason has
+      // not changed: the operator queued another message and was refused
+      // again, and silence is what made the observed dead end invisible.
+      // Clearing a block still emits only on change, so nothing spams.
+      if (control.blocked_reason !== normalized || normalized !== null) {
         this.db.prepare(`
           UPDATE task_control SET blocked_reason = ?, updated_at = ? WHERE task_id = ?
         `).run(normalized, at, taskId);
@@ -9357,6 +9469,18 @@ export class DurableStore {
         ORDER BY ordinal LIMIT 1
       `).get(taskId) as PromptQueueRow | undefined;
       const runtime = this.getTaskRuntime(taskId);
+      // A fresh mission retargets the queued message onto a write-capable seat
+      // and a brand-new session, and records that retarget durably before the
+      // admission checks read the row. The operator's message is never
+      // rewritten — only the lane that will hear it.
+      if (run && row && row.queue_item_id === queueItemId && target.freshMission && target.sessionKey
+        && continuationSeatKind(run.graph, target.nodeId) === "execute") {
+        this.db.prepare(`
+          UPDATE prompt_queue SET node_id = ?, session_key = ? WHERE queue_item_id = ?
+        `).run(target.nodeId, target.sessionKey, queueItemId);
+        row.node_id = target.nodeId;
+        row.session_key = target.sessionKey;
+      }
       if (
         !run
         || !row
@@ -9380,7 +9504,12 @@ export class DurableStore {
       const fixed = run.graph.nodes.find((node) => node.id === row.node_id);
       const replayTarget = revision?.dispatchMode === "fresh_replay"
         && this.nodeHasFreshReplayTarget(fixed);
-      if ((!session && !replayTarget) || (session && (session.runId !== taskId || session.nodeId !== row.node_id))) {
+      // A fresh mission has no session by definition: that is why it exists.
+      // Blocking it here is precisely the silent dead end §6c named.
+      const freshMission = target.freshMission === true
+        && continuationSeatKind(run.graph, row.node_id) === "execute";
+      if ((!session && !replayTarget && !freshMission)
+        || (session && (session.runId !== taskId || session.nodeId !== row.node_id))) {
         this.db.prepare(`
           UPDATE task_control SET blocked_reason = 'session_unavailable', updated_at = ? WHERE task_id = ?
         `).run(at, taskId);
@@ -11752,6 +11881,17 @@ export class DurableStore {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     }));
+  }
+
+  /**
+   * Sessions in continuation-preference order for one task: write-capable
+   * execute seats first. Clients that name no node take the head of this list
+   * and land on a worker instead of the newest judge.
+   */
+  listContinuationSessions(runId: string): AgentSessionRecord[] {
+    const run = this.getRun(runId);
+    const sessions = this.listAgentSessions(runId);
+    return run ? preferContinuationSessions(run.graph, sessions) : sessions;
   }
 
   saveProviderState(record: ProviderStateRecord): void {

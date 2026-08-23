@@ -51,6 +51,11 @@ function parseLimit(value: string): number | undefined {
   return value.trim() && Number.isSafeInteger(number) && number > 0 ? number : undefined;
 }
 
+/** W5.6: durable identities stay one tooltip away, never ambient chrome. */
+function shortIdentityLabel(value: string): string {
+  return value.length > 18 ? `${value.slice(0, 10)}…${value.slice(-6)}` : value;
+}
+
 function compact(value: number): string {
   return new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format(value);
 }
@@ -109,7 +114,7 @@ function EvidenceProvenance({ evidence }: { evidence: GoalEvidence }) {
         <>
           <span className="goal-evidence-inherited-badge">Inherited</span>
           <span>source task</span>
-          <code title={sourceTaskId}>{sourceTaskId}</code>
+          <code title={sourceTaskId}>{shortIdentityLabel(sourceTaskId)}</code>
           <span aria-hidden="true">→</span>
         </>
       )}
@@ -328,7 +333,7 @@ export function GoalPanel({
                   <strong>{item.kind.replace("_", " ")} · {item.outcome}</strong>
                   <p>{item.summary}</p>
                   <EvidenceProvenance evidence={item} />
-                  <code>{item.evidenceId}</code>
+                  <code title={item.evidenceId}>{shortIdentityLabel(item.evidenceId)}</code>
                 </div>
               </article>
             ))}
@@ -348,7 +353,7 @@ export function GoalPanel({
         </details>
       )}
       {detail && !terminal && <details className="goal-detail-drawer"><summary><strong>Replace budget</strong><span>Explicit full replacement</span></summary><GoalBudgetEditor goal={detail} disabled={disabled} onUpdate={onUpdate} /></details>}
-      <footer className="lifecycle-identity-row"><code title={selected.goalId}>goal {selected.goalId}</code><span>{selected.usage.elapsedKnown ? duration(selected.usage.elapsedMs) : "elapsed usage unknown"}</span></footer>
+      <footer className="lifecycle-identity-row"><code title={selected.goalId}>goal {shortIdentityLabel(selected.goalId)}</code><span>{selected.usage.elapsedKnown ? duration(selected.usage.elapsedMs) : "elapsed usage unknown"}</span></footer>
     </section>
   );
 }

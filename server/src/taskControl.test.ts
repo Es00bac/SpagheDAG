@@ -353,7 +353,7 @@ test("startup closes a committed run-end/turn-end kill window without redispatch
   }
 });
 
-test("a stale non-resumable ACP row blocks queued admission instead of opening a fresh session", async () => {
+test("a stale non-resumable ACP row starts a fresh mission instead of dead-ending", async () => {
   const directory = mkdtempSync(path.join(tmpdir(), "spaghedag-queue-nonresumable-"));
   const store = new DurableStore(path.join(directory, "state.sqlite"));
   const restore = installDurableStoreForTests(store);
@@ -398,15 +398,16 @@ test("a stale non-resumable ACP row blocks queued admission instead of opening a
     });
     const queueItemId = (enqueued.command.result as { queueItemId: string }).queueItemId;
     kickPromptQueue(taskId);
-    for (let attempt = 0; attempt < 50; attempt += 1) {
-      if (store.getTaskControlView(taskId)?.queue.reason === "session_not_resumable") break;
-      await new Promise<void>((resolve) => setImmediate(resolve));
+    const admittedEvents = () => store.listTaskEvents(taskId).filter((event) =>
+      event.payload.type === "prompt-queue" && event.payload.action === "admitted");
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (admittedEvents().length > 0) break;
+      await new Promise<void>((resolve) => setTimeout(resolve, 5));
     }
-    assert.equal(store.getPromptQueueItem(queueItemId)?.status, "queued");
-    assert.equal(store.getTaskControlView(taskId)?.queue.admission, "blocked");
-    assert.equal(store.getTaskControlView(taskId)?.queue.reason, "session_not_resumable");
-    assert.equal(store.listTaskEvents(taskId).filter((event) =>
-      event.payload.type === "prompt-queue" && event.payload.action === "admitted").length, 0);
+    // A stale row no longer dead-ends: the operator's message starts a fresh
+    // mission over the same workspace, admitted through the durable boundary.
+    assert.equal(admittedEvents().length, 1);
+    assert.notEqual(store.getPromptQueueItem(queueItemId)?.status, "queued");
   } finally {
     restore();
     store.close();
