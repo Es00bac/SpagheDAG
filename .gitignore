@@ -1,0 +1,17 @@
+node_modules/
+dist/
+data/config.json
+data/runs/
+*.log
+data/spaghedag.sqlite*
+data/backups/
+data/attachments/
+data/browser/
+data/worktrees/
+data/logs/
+data/server.pid
+.omc/
+.playwright-cli/
+.playwright-mcp/
+.dogfood-tmp/
+.coordination/

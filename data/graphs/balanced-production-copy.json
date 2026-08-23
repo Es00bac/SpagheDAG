@@ -1,0 +1,223 @@
+{
+  "id": "balanced-production-copy",
+  "name": "Balanced Production (copy)",
+  "nodes": [
+    {
+      "id": "in",
+      "type": "input",
+      "label": "Task",
+      "config": {},
+      "position": {
+        "x": 278,
+        "y": -28
+      }
+    },
+    {
+      "id": "cls",
+      "type": "classify",
+      "label": "Classify",
+      "config": {
+        "runtime": "acp",
+        "permissionPolicy": "deny",
+        "classes": [
+          "bugfix",
+          "feature",
+          "refactor",
+          "review",
+          "research"
+        ],
+        "classifierModel": {
+          "provider": "codex",
+          "model": "gpt-5.6-luna"
+        },
+        "role": "You are a task classifier. Read the task and classify it."
+      },
+      "position": {
+        "x": 101,
+        "y": 89
+      }
+    },
+    {
+      "id": "impl",
+      "type": "model",
+      "label": "Implement (glm)",
+      "config": {
+        "runtime": "acp",
+        "permissionPolicy": "ask",
+        "provider": "glm",
+        "model": "glm-5.3",
+        "role": "You are the implementer. Complete the task described below."
+      },
+      "position": {
+        "x": 14,
+        "y": 211
+      }
+    },
+    {
+      "id": "impl-fb1",
+      "type": "model",
+      "label": "Implement fallback (k3-256k)",
+      "config": {
+        "runtime": "acp",
+        "permissionPolicy": "ask",
+        "provider": "kimi",
+        "model": "kimi-code/k3-256k",
+        "role": "You are the implementer. Complete the task described below."
+      },
+      "position": {
+        "x": 153,
+        "y": 307
+      }
+    },
+    {
+      "id": "impl-fb2",
+      "type": "model",
+      "label": "Implement fallback (sonnet)",
+      "config": {
+        "runtime": "acp",
+        "permissionPolicy": "ask",
+        "provider": "claude",
+        "model": "sonnet",
+        "role": "You are the implementer. Complete the task described below."
+      },
+      "position": {
+        "x": 346,
+        "y": 399
+      }
+    },
+    {
+      "id": "rev",
+      "type": "review",
+      "label": "Review (opus)",
+      "config": {
+        "runtime": "acp",
+        "permissionPolicy": "ask",
+        "provider": "claude",
+        "model": "opus",
+        "role": "Review the implementation for correctness and completeness."
+      },
+      "position": {
+        "x": 69,
+        "y": 515
+      }
+    },
+    {
+      "id": "rev-fb",
+      "type": "review",
+      "label": "Review fallback (sol)",
+      "config": {
+        "runtime": "acp",
+        "permissionPolicy": "ask",
+        "provider": "codex",
+        "model": "gpt-5.6-sol",
+        "role": "Review the implementation for correctness and completeness."
+      },
+      "position": {
+        "x": 218,
+        "y": 617
+      }
+    },
+    {
+      "id": "out",
+      "type": "output",
+      "label": "Result",
+      "config": {},
+      "position": {
+        "x": 124,
+        "y": 777
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "from": "in",
+      "to": "cls",
+      "kind": "success"
+    },
+    {
+      "id": "e2",
+      "from": "cls",
+      "to": "impl",
+      "kind": "success",
+      "label": "bugfix"
+    },
+    {
+      "id": "e3",
+      "from": "cls",
+      "to": "impl",
+      "kind": "success",
+      "label": "feature"
+    },
+    {
+      "id": "e4",
+      "from": "cls",
+      "to": "impl",
+      "kind": "success",
+      "label": "refactor"
+    },
+    {
+      "id": "e5",
+      "from": "cls",
+      "to": "impl",
+      "kind": "success",
+      "label": "review"
+    },
+    {
+      "id": "e6",
+      "from": "cls",
+      "to": "impl",
+      "kind": "success",
+      "label": "research"
+    },
+    {
+      "id": "e7",
+      "from": "impl",
+      "to": "rev",
+      "kind": "success"
+    },
+    {
+      "id": "e8",
+      "from": "impl",
+      "to": "impl-fb1",
+      "kind": "limit"
+    },
+    {
+      "id": "e9",
+      "from": "impl-fb1",
+      "to": "rev",
+      "kind": "success"
+    },
+    {
+      "id": "e10",
+      "from": "impl-fb1",
+      "to": "impl-fb2",
+      "kind": "limit"
+    },
+    {
+      "id": "e11",
+      "from": "impl-fb2",
+      "to": "rev",
+      "kind": "success"
+    },
+    {
+      "id": "e12",
+      "from": "rev",
+      "to": "out",
+      "kind": "success"
+    },
+    {
+      "id": "e13",
+      "from": "rev",
+      "to": "rev-fb",
+      "kind": "limit"
+    },
+    {
+      "id": "e14",
+      "from": "rev-fb",
+      "to": "out",
+      "kind": "success"
+    }
+  ],
+  "builtin": false
+}

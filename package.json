@@ -1,0 +1,21 @@
+{
+  "name": "spaghedag",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "workspaces": [
+    "server",
+    "web",
+    "cli"
+  ],
+  "scripts": {
+    "dev": "concurrently \"npm run dev -w server\" \"npm run dev -w web\"",
+    "build": "npm run build -w server && npm run build -w web && npm run build -w cli",
+    "start": "npm run start -w server",
+    "test": "npm test -w server && npm test -w web && npm test -w cli",
+    "spaghedag": "npm run start -w cli"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

@@ -1,0 +1,81 @@
+{
+  "id": "extensions-live-graph",
+  "name": "Extensions Live Graph",
+  "preset": {
+    "intent": "direct",
+    "summary": "Live acceptance graph for a node-mounted saved command.",
+    "recommendedFor": "Extension graph acceptance only.",
+    "cost": "minimal",
+    "latency": "fast",
+    "learning": "off",
+    "stages": [
+      "Mounted command",
+      "Result"
+    ]
+  },
+  "nodes": [
+    {
+      "id": "in",
+      "type": "input",
+      "label": "Task",
+      "config": {},
+      "position": {
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "id": "m",
+      "type": "model",
+      "label": "Mounted command",
+      "config": {
+        "runtime": "acp",
+        "permissionPolicy": "allow",
+        "provider": "kimi",
+        "model": "kimi-code/k3",
+        "effort": "low",
+        "role": "Follow the node-mounted saved command and answer concisely.",
+        "extensionIds": [
+          "ext_93edeca7d9831ba33b9689ef4317c2e85c3c9a05a383e0ec45873164eaa6c360"
+        ],
+        "extensionArgs": {
+          "ext_93edeca7d9831ba33b9689ef4317c2e85c3c9a05a383e0ec45873164eaa6c360": "src/sample.ts"
+        },
+        "implicitExtensions": "deny"
+      },
+      "position": {
+        "x": 0,
+        "y": 160
+      }
+    },
+    {
+      "id": "out",
+      "type": "output",
+      "label": "Result",
+      "config": {},
+      "position": {
+        "x": 0,
+        "y": 340
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "from": "in",
+      "to": "m",
+      "kind": "success",
+      "channel": "control",
+      "dataType": "control"
+    },
+    {
+      "id": "e2",
+      "from": "m",
+      "to": "out",
+      "kind": "success",
+      "channel": "control",
+      "dataType": "control"
+    }
+  ],
+  "builtin": false
+}

@@ -1,0 +1,31 @@
+{
+  "name": "@spaghedag/cli",
+  "private": true,
+  "version": "0.1.0",
+  "description": "SpagheDAG CLI and TUI client",
+  "type": "module",
+  "bin": {
+    "spaghedag": "dist/index.js"
+  },
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "build": "tsc",
+    "test": "npm run build && node --test dist/*.test.js",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@xterm/headless": "^6.0.0",
+    "ink": "^7.1.1",
+    "ink-text-input": "^6.0.0",
+    "react": "^19.2.8",
+    "ws": "^8.21.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "@types/react": "^19.2.18",
+    "@types/ws": "^8.18.1",
+    "tsx": "^4.23.12",
+    "typescript": "~5.7.2"
+  }
+}

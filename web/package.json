@@ -1,0 +1,30 @@
+{
+  "name": "@spaghedag/web",
+  "private": true,
+  "version": "0.1.0",
+  "description": "SpagheDAG interface: coding-agent tasks, programmable routing graphs, and memory",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "test": "tsx --test test/*.test.ts",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "@xyflow/react": "^12.3.6",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-markdown": "^10.1.0",
+    "rehype-highlight": "^7.0.2",
+    "remark-gfm": "^4.0.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^6.1.0",
+    "typescript": "~5.7.2",
+    "vite": "^8.2.2"
+  }
+}

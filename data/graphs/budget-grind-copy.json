@@ -1,0 +1,135 @@
+{
+  "id": "budget-grind-copy",
+  "name": "Budget Grind (copy)",
+  "nodes": [
+    {
+      "id": "in",
+      "type": "input",
+      "label": "Task",
+      "config": {},
+      "position": {
+        "x": 28,
+        "y": 1
+      }
+    },
+    {
+      "id": "impl",
+      "type": "model",
+      "label": "Implement (luna)",
+      "config": {
+        "runtime": "acp",
+        "permissionPolicy": "ask",
+        "provider": "codex",
+        "model": "gpt-5.6-luna",
+        "role": "You are the implementer. Complete the task described below."
+      },
+      "position": {
+        "x": 0,
+        "y": 120
+      }
+    },
+    {
+      "id": "impl-fb",
+      "type": "model",
+      "label": "Implement fallback (kimi-for-coding)",
+      "config": {
+        "runtime": "acp",
+        "permissionPolicy": "ask",
+        "provider": "kimi",
+        "model": "kimi-code/kimi-for-coding",
+        "role": "You are the implementer. Complete the task described below."
+      },
+      "position": {
+        "x": 125,
+        "y": 224
+      }
+    },
+    {
+      "id": "rev",
+      "type": "review",
+      "label": "Review (terra)",
+      "config": {
+        "runtime": "acp",
+        "permissionPolicy": "ask",
+        "provider": "codex",
+        "model": "gpt-5.6-terra",
+        "role": "Review the implementation for correctness and completeness."
+      },
+      "position": {
+        "x": -8,
+        "y": 326
+      }
+    },
+    {
+      "id": "rev-fb",
+      "type": "review",
+      "label": "Review fallback (sonnet)",
+      "config": {
+        "runtime": "acp",
+        "permissionPolicy": "ask",
+        "provider": "claude",
+        "model": "sonnet",
+        "role": "Review the implementation for correctness and completeness."
+      },
+      "position": {
+        "x": 138,
+        "y": 433
+      }
+    },
+    {
+      "id": "out",
+      "type": "output",
+      "label": "Result",
+      "config": {},
+      "position": {
+        "x": 29,
+        "y": 556
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e24",
+      "from": "in",
+      "to": "impl",
+      "kind": "success"
+    },
+    {
+      "id": "e25",
+      "from": "impl",
+      "to": "rev",
+      "kind": "success"
+    },
+    {
+      "id": "e26",
+      "from": "impl",
+      "to": "impl-fb",
+      "kind": "limit"
+    },
+    {
+      "id": "e27",
+      "from": "impl-fb",
+      "to": "rev",
+      "kind": "success"
+    },
+    {
+      "id": "e28",
+      "from": "rev",
+      "to": "out",
+      "kind": "success"
+    },
+    {
+      "id": "e29",
+      "from": "rev",
+      "to": "rev-fb",
+      "kind": "limit"
+    },
+    {
+      "id": "e30",
+      "from": "rev-fb",
+      "to": "out",
+      "kind": "success"
+    }
+  ],
+  "builtin": false
+}
