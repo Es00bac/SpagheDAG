@@ -798,3 +798,7 @@ for the attributed Claude, Codex, Kimi, and GLM architecture review. The
 [dogfood RC evaluation](./docs/DOGFOOD_EVALUATION.md) records the ten-task
 quality, capacity, and Codex-displacement evidence instead of extrapolating
 savings from feature completeness.
+
+## License
+
+SPDX-License-Identifier: GPL-3.0-or-later. Licensed under the GNU General Public License, version 3 or later; see [COPYING](COPYING).
